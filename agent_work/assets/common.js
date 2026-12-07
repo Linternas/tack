@@ -112,6 +112,10 @@
       url.searchParams.set('project', picker.value);
       url.searchParams.delete('workspace');
       url.searchParams.delete('ticket');
+      if (/^\/qa(?:\/|\.html)?$/.test(url.pathname)) {
+        for (const key of ['case', 'run', 'report', 'offset', 'q', 'area', 'status', 'kind', 'mode']) url.searchParams.delete(key);
+        url.hash = '';
+      }
       location.assign(url);
     });
   }).catch((error) => {

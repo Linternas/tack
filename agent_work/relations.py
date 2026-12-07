@@ -1,5 +1,6 @@
 """Task hierarchy and directed links share the task's versioned write transaction."""
 from collections import Counter
+from .worklists import is_archived
 
 KINDS = {'parent', 'blocked_by', 'duplicate_of', 'superseded_by', 'relates_to'}
 LINK_TYPES = {'duplicate_of', 'superseded_by', 'relates_to'}
@@ -39,10 +40,10 @@ def validate(tasks, task_id):
         if target == task_id or target not in tasks:
             raise BoardError('같은 프로젝트의 다른 작업을 연결해주세요: '+target)
     parent = tasks.get(task['parent_id'])
-    if parent and parent['status'] == 'done' and task['status'] not in {'done', 'archived'}:
+    if parent and parent['status'] == 'done' and task['status'] != 'done' and not is_archived(task):
         raise BoardError('완료된 상위 작업을 먼저 재개한 뒤 열린 하위 작업을 연결해주세요.')
     children = [t for t in tasks.values() if t['parent_id'] == task_id]
-    if task['status'] == 'done' and any(t['status'] not in {'done', 'archived'} for t in children):
+    if task['status'] == 'done' and any(t['status'] != 'done' and not is_archived(t) for t in children):
         raise BoardError('미완료 하위 작업이 있습니다. 하위 결과와 상위 완료 조건을 확인해주세요.')
 
     def cyclic(neighbors):
@@ -80,7 +81,8 @@ def overview(tasks, task_id, limit=5, offset=0):
             return
         seen.add((kind, target))
         task = tasks[target]
-        items.append({'type':kind, 'outgoing':outgoing, **{k:task[k] for k in ('id','title','queue','status','version')}})
+        items.append({'type':kind, 'outgoing':outgoing, 'is_archived':is_archived(task),
+                      **{k:task[k] for k in ('id','title','queue','status','version')}})
 
     task = tasks[task_id]
     if task['parent_id']:

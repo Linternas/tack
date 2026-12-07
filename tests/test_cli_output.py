@@ -39,12 +39,65 @@ class CliOutputTests(unittest.TestCase):
         selected = next(t for t in result['tasks'] if t['id'] == self.task['id'])
         self.assertEqual(selected['blocked_by'], [self.dep['id']])
         self.assertNotIn('next_action', selected)
+        self.assertNotIn('tags', selected)
         self.assertEqual(result['sessions'][0]['version'], 1)
         self.assertNotIn('next_action', result['sessions'][0])
         full = self.cli('status', '--full')
-        self.assertEqual(full['tasks'][0].keys(), {'id','title','page_path','queue','is_api_request','category','status','version','blocked_by','next_action'})
+        self.assertEqual(full['tasks'][0].keys(), {'id','title','page_path','external_issue_url','queue','is_api_request','is_archived','category','status','version','blocked_by','next_action','tags'})
         self.assertIn('next_action', full['sessions'][0])
         self.assertEqual(len(self.cli('status', '--all')['tasks']), 3)
+
+    def test_external_issue_link_filters_without_changing_ticket_state(self):
+        url = 'https://tracker.example.org/issues/REQ-124'
+        original = self.store.write({'version': self.task['version'], 'sources': [{'label': 'Reference', 'url': url}]}, self.task['id'])['task']
+        self.assertEqual(self.cli('status', '--external-requested')['total_tasks'], 0)
+        for unsafe in ('http://tracker.example.org/REQ-124', 'https://user:pass@tracker.example.org/REQ-124',
+                       'https://tracker.example.org/REQ-124?access_token=sensitive', 'https:\\tracker.example.org/REQ-124'):
+            self.cli('task', 'update', self.dep['id'], '--json', '-', ok=False,
+                     data={'version': self.dep['version'], 'external_issue_url': unsafe})
+        saved = self.store.write({'version': self.dep['version'], 'external_issue_url': url}, self.dep['id'])['task']
+        self.assertEqual((saved['queue'], saved['status'], saved['is_api_request']), ('waiting', 'waiting_api', True))
+        self.assertEqual(self.cli('task', 'show', self.dep['id'])['task']['external_issue_url'], url)
+        filtered = self.cli('status', '--external-requested', '--api-only')
+        self.assertEqual([task['id'] for task in filtered['tasks']], [self.dep['id']])
+        self.assertEqual(filtered['sessions'], [])
+        self.assertEqual(self.cli('task', 'show', original['id'])['task']['external_issue_url'], '')
+        self.store.write({'version': saved['version'], 'external_issue_url': ''}, self.dep['id'])
+        self.assertEqual(self.cli('status', '--external-requested')['total_tasks'], 0)
+
+    def test_ticket_tags_normalize_and_filter_independently(self):
+        self.store.write({'version':self.task['version'],'tags':['Regression follow-up']}, self.task['id'])
+        saved=self.store.write({'version':self.dep['version'], 'external_issue_url':'https://tracker.example.org/REQ-124',
+                               'tags':[' Regression ', 'regression', '회귀 QA']},self.dep['id'])['task']
+        self.assertEqual(saved['tags'],['Regression','회귀 QA'])
+        self.assertEqual(self.cli('task','show',saved['id'])['task']['tags'],saved['tags'])
+        session=self.store.checkpoint({'task_id':saved['id'],'goal':'tagged','next_action':'verify'})['session']
+        filtered=self.cli('status','--tag','REGRESSION','--api-only','--external-requested')
+        self.assertEqual([task['id'] for task in filtered['tasks']],[saved['id']])
+        self.assertEqual(filtered['tasks'][0]['tags'],saved['tags'])
+        self.assertEqual([row['id'] for row in filtered['sessions']],[session['id']])
+        self.assertEqual(self.cli('status','--tag','gress')['total_tasks'],0)
+        self.cli('status','--tag',' ',ok=False)
+
+        for invalid in ('Regression', [''], ['has,comma'], ['line\nbreak'], [1], ['tag']*21, ['t'*49]):
+            self.cli('task','update',saved['id'],'--json','-',data={'version':saved['version'],'tags':invalid},ok=False)
+        changed=self.store.write({'version':saved['version'],'queue':'todo','is_archived':True},saved['id'])['task']
+        self.assertEqual(changed['tags'],saved['tags'])
+        self.assertEqual(self.cli('status','--tag','regression')['total_tasks'],0)
+        self.assertEqual(self.cli('status','--tag','regression','--queue','archived')['total_tasks'],1)
+        cleared=self.store.write({'version':changed['version'],'is_archived':False,'tags':[]},saved['id'])['task']
+        self.assertEqual(cleared['tags'],[])
+        self.assertEqual(self.cli('status','--tag','regression','--all')['total_tasks'],0)
+
+    def test_old_ticket_and_head_have_empty_tags_without_writing(self):
+        with self.store.connect() as db:
+            db.execute("UPDATE tasks SET data=json_remove(data,'$.tags') WHERE id=?", (self.task['id'],))
+            db.execute("UPDATE task_heads SET data=json_remove(data,'$.tags') WHERE id=?", (self.dep['id'],))
+        before=self.store.path.read_bytes()
+        for task in (self.task, self.dep):
+            self.assertEqual(self.cli('task','show',task['id'])['task']['tags'],[])
+        self.assertEqual(self.cli('task','show',self.task['id'],'--full')['task']['tags'],[])
+        self.assertEqual(self.store.path.read_bytes(),before)
 
     def test_filters_explicit_completed_status_and_sessions(self):
         result = self.cli('status', '--status', 'in_progress,todo', '--category', 'task', '--search', 'mixedcase')
@@ -59,7 +112,7 @@ class CliOutputTests(unittest.TestCase):
 
     def test_write_receipts_full_results_and_conflicts(self):
         created = self.cli('task', 'add', 'New')['task']
-        self.assertEqual(set(created), {'id','version','queue','updated_at'})
+        self.assertEqual(set(created), {'id','version','queue','is_archived','updated_at'})
         started = self.cli('task', 'start', created['id'], '--version', '1')['task']
         self.assertEqual(started['version'], 2)
         self.cli('task', 'start', created['id'], '--version', '1', ok=False)
@@ -94,18 +147,33 @@ class CliOutputTests(unittest.TestCase):
         self.assertEqual(self.store.resume(self.task['id'])['dependencies'][0]['detail'], 'dependency-secret-detail')
 
     def test_large_status_sessions_and_resume_are_bounded(self):
-        for i in range(15):self.store.write({'title':'extra '+str(i)})
+        for i in range(15):
+            extra=self.store.write({'title':'extra '+str(i)})['task']
+            if i<3:
+                self.store.checkpoint({'task_id':extra['id'],'goal':'extra goal','next_action':'verify'})
         big='실제 검증 원문\n'*1800
         self.store.write({'version':self.task['version'],'verification':big,'qa':{**self.task['qa'],'actual':big}},self.task['id'])
         result=self.cli('status')
-        self.assertEqual(len(result['tasks']),10);self.assertTrue(result['has_more']);self.assertEqual(result['total_tasks'],17)
+        self.assertEqual(result['limit'],3)
+        self.assertEqual(len(result['tasks']),3)
+        self.assertEqual(len(result['sessions']),3)
+        self.assertTrue(result['has_more'])
+        self.assertEqual(result['total_tasks'],17)
+        self.assertEqual(result['total_sessions'],4)
+        self.assertEqual(result['counts'],{'in_progress':1,'issue':15,'waiting':1})
+        full=self.cli('status','--full')
+        self.assertEqual((len(full['tasks']),len(full['sessions'])),(17,4))
+        next_page=self.cli('status','--offset','3')
+        self.assertFalse({task['id'] for task in result['tasks']} & {task['id'] for task in next_page['tasks']})
+        self.assertEqual(len(self.cli('search','extra')['matches']),5)
         resumed=self.cli('resume',self.task['id'])
         self.assertNotIn('verification',resumed['task']);self.assertNotIn('qa',resumed['task'])
         self.assertLess(len(json.dumps(resumed,ensure_ascii=False).encode()),5000)
         self.assertEqual(self.cli('task','show',self.task['id'],'--full')['task']['verification'],big)
         section=self.cli('task','show',self.task['id'],'--section','verification','--full')
         self.assertEqual(section['text'],big)
-        self.assertEqual(self.cli('status','--limit','2')['limit'],2)
+        limited=self.cli('status','--limit','2')
+        self.assertEqual((limited['limit'],len(limited['tasks']),len(limited['sessions'])),(2,2,2))
         self.cli('status','--limit','0',ok=False)
         self.cli('status','--offset','-1',ok=False)
 

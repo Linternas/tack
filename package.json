@@ -10,7 +10,8 @@
     "agent_work/**/*.py",
     "agent_work/assets/",
     "templates/",
-    "README.md"
+    "README.md",
+    "README.ko.md"
   ],
   "engines": {
     "node": ">=18"

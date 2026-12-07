@@ -86,6 +86,18 @@ async function setup(context, fixture, url = 'http://127.0.0.1:8788/') {
     let data;
     const method = options.method || 'GET';
     if (url === '/api/tasks' && method === 'GET') data = { tasks: records.map(task=>({...structuredClone(task),queue:queueOf(task),is_api_request:task.is_api_request ?? (task.category==='api')})), saved_at: '2026-10-22T01:00:00Z' };
+    else if (url.startsWith('/api/qa/cases?')) {
+      const id = new URL(url, window.location.origin).searchParams.get('ticket');
+      const cases = id === 'QA-001' ? [{caseId: 'ctms.device', version: '1', title: '시설 측정기기',
+        latestResults: [
+          {kind: 'browser', mode: 'mock', status: 'passed', runId: 'qa-mock'},
+          {kind: 'browser', mode: 'real', status: 'not_run', runId: 'qa-browser'},
+          {kind: 'api', mode: 'mock', status: 'passed', runId: 'qa-mock'},
+          {kind: 'visual', mode: 'mock', status: 'review_pending', runId: 'qa-visual'},
+          {kind: 'api', mode: 'real', status: 'blocked', runId: 'qa-real'},
+        ]}] : [];
+      data = {cases, total: cases.length};
+    }
     else if (url.startsWith('/api/source')) data = { text: '<script>unsafe()</script> 원문' };
     else if (url.endsWith('/relations') && method === 'POST') {
       const payload=JSON.parse(options.body);const task=records.find(t=>t.id===url.split('/').at(-2));
@@ -102,7 +114,7 @@ async function setup(context, fixture, url = 'http://127.0.0.1:8788/') {
       const id = url.split('/').at(-1);
       const index = records.findIndex((task) => task.id === id);
       const candidate = normalizeQueue(index >= 0 ? { ...records[index], ...payload } : {category:'task',status:'todo',...payload},payload);
-      if (forceConflict) { status = 409; data = { error: '다른 창에서 이미 변경됐습니다.' }; }
+      if (forceConflict || (method === 'PATCH' && payload.version !== records[index]?.version)) { status = 409; data = { error: '다른 창에서 이미 변경됐습니다.' }; }
       else if (candidate.category === 'qa' && candidate.status === 'done' && (!['passed', 'not_applicable'].includes(candidate.qa_result) || !candidate.qa.actual.trim())) { status = 400; data = { error: 'QA 완료에는 통과 또는 해당 없음 판정과 실제 결과가 필요합니다.' }; }
       else {
         const task = index >= 0 ? {...candidate,version:records[index].version+1} : makeTask('LOCAL-0001',candidate.title,candidate.category,candidate.status,candidate);
@@ -135,15 +147,32 @@ async function toggleTaskMap(ui, open = true) {
   return map;
 }
 
-test('ticket reader opens beside the filtered list and returns focus to the selected title', async (t) => {
+test('ticket detail links related QA cases and real or mock results without mutating the ticket', async (t) => {
+  const ui = await setup(t);
+  await ui.click('.task-title[data-open="QA-001"]');
+  const cases = ui.document.querySelector('.ticket-qa-cases');
+  assert.equal(ui.calls.some(call => call.url.startsWith('/api/qa/cases')), false);
+  const opened = new Promise(resolve => cases.addEventListener('toggle', resolve, {once: true}));
+  cases.open = true;
+  await opened;
+  await tick();
+  assert.equal(cases.querySelector('.ticket-qa-list > li > a').href, 'http://127.0.0.1:8788/qa?qa=cases&ticket=QA-001&case=ctms.device');
+  assert.match(cases.textContent, /API 직접 검증 · 실데이터 · 차단/);
+  assert.match(cases.textContent, /브라우저 UI · Mock · 통과/);
+  const snapshotLink = cases.querySelector('a[href*="qa-real"]');
+  assert.equal(new URL(snapshotLink.href).searchParams.get('report'), 'detail');
+  assert.equal(new URL(snapshotLink.href).searchParams.get('case'), 'ctms.device');
+  assert.equal(ui.calls.some(call => call.method && call.method !== 'GET'), false);
+});
+
+test('ticket drawer opens over the filtered list and returns focus after Escape', async (t) => {
   const ui = await setup(t, undefined, 'http://127.0.0.1:8788/?project=demo&workspace=%2Fwork#board');
   await ui.change('search', '목록');
   await ui.click('.task-title[data-open="ISSUE-001"]');
-  assert.equal(ui.$('detail-panel').tagName, 'SECTION');
-  assert.equal(ui.document.querySelector('dialog[open]'), null);
-  assert.equal(ui.$('workspace-layout').hasAttribute('data-ticket-open'), true);
-  assert.equal(ui.$('detail-empty').hidden, true);
-  assert.equal(ui.$('detail-content').hidden, false);
+  const panel = ui.$('detail-panel');
+  assert.equal(ui.document.querySelector('dialog[open]'), panel);
+  assert.equal(panel.getAttribute('aria-labelledby'), 'detail-title');
+  assert.equal(ui.$('ticket-list').hidden, false);
   assert.equal(ui.document.activeElement, ui.$('detail-id'));
   const title = ui.document.querySelector('.task-title[data-open="ISSUE-001"]');
   assert.equal(title.getAttribute('aria-current'), 'true');
@@ -153,10 +182,10 @@ test('ticket reader opens beside the filtered list and returns focus to the sele
   assert.ok(headings.indexOf('완료·확인 기준') < headings.indexOf('작업 관계'));
   assert.equal(new URL(ui.window.location.href).searchParams.get('ticket'), 'ISSUE-001');
 
-  ui.$('detail-id').dispatchEvent(new ui.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-  assert.equal(ui.$('workspace-layout').hasAttribute('data-ticket-open'), false);
-  assert.equal(ui.$('detail-content').hidden, true);
-  assert.equal(ui.$('detail-empty').hidden, false);
+  const cancel = new ui.window.Event('cancel', {cancelable: true});
+  assert.equal(panel.dispatchEvent(cancel), false);
+  assert.equal(panel.open, false);
+  assert.equal(ui.$('detail-content').childElementCount, 0);
   assert.equal(ui.document.activeElement, title);
   assert.equal(title.hasAttribute('aria-current'), false);
   assert.equal(ui.$('search').value, '목록');
@@ -165,46 +194,98 @@ test('ticket reader opens beside the filtered list and returns focus to the sele
   assert.equal(ui.window.location.hash, '#board');
 });
 
-test('slash opens mobile search and keeps a visible desktop reader open', async (t) => {
+test('slash opens list search from the drawer and leaves inputs and nested dialogs alone', async (t) => {
   const ui = await setup(t);
   const slash = (target) => target.dispatchEvent(new ui.window.KeyboardEvent('keydown', {
     key: '/', bubbles: true, cancelable: true,
   }));
   await ui.click('.task-title[data-open="ISSUE-001"]');
-  assert.equal(slash(ui.$('detail-id')), false);
-  assert.equal(ui.document.activeElement, ui.$('search'));
-  assert.equal(ui.$('workspace-layout').hasAttribute('data-ticket-open'), true);
-
-  const getStyle = ui.window.getComputedStyle.bind(ui.window);
-  ui.window.getComputedStyle = (element) => element === ui.$('ticket-list') &&
-      ui.$('workspace-layout').hasAttribute('data-ticket-open') ? {display: 'none'} : getStyle(element);
+  assert.equal(slash(ui.$('relation-target')), true);
   ui.$('detail-title').setAttribute('contenteditable', 'true');
   assert.equal(slash(ui.$('detail-title')), true);
   await ui.click('[data-edit="ISSUE-001"]');
   assert.equal(slash(ui.$('detail-id')), true);
   await ui.click('#cancel-edit');
-  assert.equal(ui.$('workspace-layout').hasAttribute('data-ticket-open'), true);
+  assert.equal(ui.$('detail-panel').open, true);
   assert.equal(slash(ui.$('detail-id')), false);
-  assert.equal(ui.$('workspace-layout').hasAttribute('data-ticket-open'), false);
+  assert.equal(ui.$('detail-panel').open, false);
   assert.equal(ui.document.activeElement, ui.$('search'));
 });
 
-test('offscreen selected rows are revealed and can scroll into view when closing the reader', async (t) => {
+test('opening and closing a drawer preserves the original list scroll', async (t) => {
   const ui = await setup(t);
   const title = ui.document.querySelector('.task-title[data-open="ISSUE-001"]');
-  ui.$('ticket-list').getBoundingClientRect = () => ({top: 0, bottom: 400});
-  ui.$('ticket-list').querySelector('.table-scroll').getBoundingClientRect = () => ({top: 90, bottom: 390});
-  title.getBoundingClientRect = () => ({top: 430, bottom: 460});
-  let revealOptions;
-  title.scrollIntoView = options => { revealOptions = options; };
+  const list = ui.$('ticket-list').querySelector('.table-scroll');
+  list.scrollTop = 180;
+  title.scrollIntoView = () => { list.scrollTop = 0; };
   await ui.click('.task-title[data-open="ISSUE-001"]');
-  assert.equal(revealOptions?.block, 'nearest');
+  assert.equal(list.scrollTop, 180);
   const focus = title.focus.bind(title);
   let focusOptions;
   title.focus = options => { focusOptions = options; focus(options); };
   await ui.click('#close-detail');
-  assert.equal(focusOptions?.preventScroll, false);
+  assert.equal(focusOptions?.preventScroll, true);
   assert.equal(ui.document.activeElement, title);
+  assert.equal(list.scrollTop, 180);
+});
+
+test('a primary backdrop click closes the drawer and returns focus to the original row', async (t) => {
+  const ui = await setup(t, undefined, 'http://127.0.0.1:8788/?project=demo&workspace=%2Fwork');
+  await ui.change('search', '목록');
+  const title = ui.document.querySelector('.task-title[data-open="ISSUE-001"]');
+  await ui.click('.task-title[data-open="ISSUE-001"]');
+  const panel = ui.$('detail-panel');
+  panel.getBoundingClientRect = () => ({left: 300, right: 900, top: 0, bottom: 700});
+  for (const type of ['pointerdown', 'click']) {
+    const event = new ui.window.MouseEvent(type, {bubbles: true, clientX: 150, clientY: 140, button: 0});
+    Object.defineProperty(event, 'pointerId', {value: 1});
+    panel.dispatchEvent(event);
+  }
+  assert.equal(panel.open, false);
+  assert.equal(ui.document.activeElement, title);
+  assert.equal(ui.$('search').value, '목록');
+  assert.deepEqual(ui.rows(), ['ISSUE-001']);
+  assert.equal(ui.window.location.search, '?project=demo&workspace=%2Fwork');
+});
+
+test('drawer padding, drags, secondary and canceled pointers, nested dialogs and fullscreen do not dismiss', async (t) => {
+  const ui = await setup(t);
+  await ui.click('.task-title[data-open="ISSUE-001"]');
+  const panel = ui.$('detail-panel');
+  panel.getBoundingClientRect = () => ({left: 300, right: 900, top: 0, bottom: 700});
+  const pointer = (type, x, {target = panel, button = 0, id = 1, primary = true} = {}) => {
+    const event = new ui.window.MouseEvent(type, {bubbles: true, clientX: x, clientY: 140, button});
+    Object.defineProperties(event, {pointerId: {value: id}, isPrimary: {value: primary}});
+    target.dispatchEvent(event);
+    assert.equal(panel.open, true);
+  };
+  pointer('click', 150);
+  pointer('pointerdown', 380);
+  pointer('click', 380);
+  pointer('pointerdown', 380, {target: ui.$('detail-content')});
+  pointer('click', 150);
+  pointer('pointerdown', 150);
+  pointer('click', 380);
+  pointer('pointerdown', 150, {button: 2});
+  pointer('click', 150, {button: 2});
+  pointer('pointerdown', 150, {primary: false});
+  pointer('click', 150, {primary: false});
+  pointer('pointerdown', 150);
+  pointer('click', 150, {id: 2});
+  pointer('pointerdown', 150);
+  pointer('pointercancel', 150);
+  pointer('click', 150);
+
+  await ui.click('[data-edit="ISSUE-001"]');
+  assert.equal(ui.$('editor').open, true);
+  pointer('pointerdown', 150);
+  pointer('click', 150);
+  assert.equal(ui.$('editor').open, true);
+  await ui.click('#cancel-edit');
+  await ui.click('#toggle-detail-view');
+  assert.equal(panel.hasAttribute('data-fullscreen'), true);
+  pointer('pointerdown', 150);
+  pointer('click', 150);
 });
 
 test('a completed ticket deep link highlights its row in the completed view', async (t) => {
@@ -219,10 +300,11 @@ test('a completed ticket deep link highlights its row in the completed view', as
   assert.equal(ui.$('search').value, '보이지 않는 제목');
 });
 
-test('an archived ticket deep link selects the archived list', async (t) => {
+test('an archived ticket deep link selects the archive chip without clearing the record view', async (t) => {
   const archived = makeTask('LOCAL-0041', '보관한 정책', 'task', 'archived');
   const ui = await setup(t, [archived], 'http://127.0.0.1:8788/?ticket=LOCAL-0041');
-  assert.equal(ui.$('record-view').value, 'archived');
+  assert.equal(ui.$('record-view').value, 'all');
+  assert.equal(ui.$('archive-filter').getAttribute('aria-pressed'), 'true');
   assert.deepEqual(ui.rows(), ['LOCAL-0041']);
   assert.equal(ui.document.querySelector('.task-title[aria-current="true"]').dataset.open, 'LOCAL-0041');
   assert.equal(ui.$('detail-title').textContent, '보관한 정책');
@@ -261,7 +343,7 @@ test('ticket requests that resolve after switching or closing cannot change the 
   await tick();
   assert.equal(ui.$('detail-content').childElementCount, 0);
   assert.equal(ui.$('detail-content').getAttribute('aria-busy'), null);
-  assert.equal(ui.$('detail-empty').hidden, false);
+  assert.equal(ui.$('detail-panel').open, false);
 });
 
 test('archiving a ticket updates the list without interrupting a different document', async (t) => {
@@ -272,13 +354,15 @@ test('archiving a ticket updates the list without interrupting a different docum
     ? new Promise(resolve => { settle = () => resolve(original(url, options)); })
     : original(url, options);
   await ui.click('[data-open="ISSUE-001"]');
-  await ui.click('[data-archive="ISSUE-001"]');
+  await ui.click('#detail-content [data-archive="ISSUE-001"]');
   await ui.click('[data-open="QA-001"]');
   settle();
   await tick();
   assert.equal(ui.$('detail-title').textContent, '입력 저장 QA');
   assert.equal(ui.rows().includes('ISSUE-001'), false);
-  assert.equal(ui.records.find(task => task.id === 'ISSUE-001').queue, 'archived');
+  const archived = ui.records.find(task => task.id === 'ISSUE-001');
+  assert.equal(archived.is_archived, true);
+  assert.equal(archived.queue, 'issue');
 });
 
 test('refresh preserves a draft and an open map for the same ticket version', async (t) => {
@@ -391,7 +475,7 @@ test('a list refresh taken before a successful archive is fetched again', async 
   };
   await ui.click('[data-open="ISSUE-001"]');
   await ui.click('#refresh');
-  await ui.click('[data-archive="ISSUE-001"]');
+  await ui.click('#detail-content [data-archive="ISSUE-001"]');
   await ui.click('[data-open="DEC-001"]');
   settleSnapshot();
   await tick();
@@ -951,9 +1035,88 @@ test('new records render text safely and archive is reversible', async (t) => {
   assert.equal(ui.document.querySelector('img'), null);
   assert.match(ui.$('detail-title').textContent, /<img/);
   await ui.click('[data-archive="LOCAL-0001"]');
-  assert.equal(ui.records.at(-1).status, 'archived');
+  assert.equal(ui.records.at(-1).is_archived, true);
+  assert.equal(ui.records.at(-1).status, 'todo');
   await ui.click('[data-archive="LOCAL-0001"]');
-  assert.equal(ui.records.at(-1).status, 'needs_recheck');
+  assert.equal(ui.records.at(-1).is_archived, false);
+  assert.equal(ui.records.at(-1).status, 'todo');
+});
+
+test('problem and waiting rows archive without opening detail and restore to the original queues', async (t) => {
+  const ui = await setup(t);
+  const count = queue => ui.document.querySelector(`#metrics [data-queue="${queue}"] strong`).textContent;
+  for (const [id, queue] of [['ISSUE-001', 'issue'], ['DEC-001', 'waiting']]) {
+    const previous = ui.records.find(task => task.id === id);
+    const priorCount = Number(count(queue));
+    const action = `#task-rows [data-archive="${id}"]`;
+    assert.equal(ui.document.querySelector(action).getAttribute('aria-label'), `${id} 티켓 보관`);
+    await ui.click(action);
+    const body = JSON.parse(ui.calls.findLast(call => call.method === 'PATCH').body);
+    assert.deepEqual(body, {version: previous.version, is_archived: true, note: '보관함으로 이동'});
+    assert.equal(ui.$('detail-panel').open, false);
+    assert.equal(ui.rows().includes(id), false);
+    assert.equal(Number(count(queue)), priorCount - 1);
+    await ui.change('search', id);
+    assert.equal(ui.$('archive-filter').getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(ui.rows(), [id]);
+    assert.equal(ui.document.querySelector(`[data-task-id="${id}"] .badge.archived`).textContent, '보관');
+    await ui.click(`#task-rows [data-open="${id}"]`);
+    await ui.click(`#detail-content [data-archive="${id}"]`);
+    const restored = ui.records.find(task => task.id === id);
+    assert.equal(restored.is_archived, false);
+    assert.equal(restored.queue, queue);
+    assert.equal(restored.category, previous.category);
+    assert.equal(restored.status, previous.status);
+    assert.match(ui.$('toast').textContent, /기존 상태가 유지/);
+    assert.equal(ui.$('record-view').value, 'all');
+    assert.equal(ui.$('archive-filter').getAttribute('aria-pressed'), 'false');
+    assert.deepEqual(ui.rows(), [id]);
+    await ui.click('#close-detail');
+    await ui.click('#reset-filters');
+    assert.equal(Number(count(queue)), priorCount);
+  }
+});
+
+test('archive request locks matching actions and unlocks them after a version conflict', async (t) => {
+  const ui = await setup(t);
+  const original = ui.window.fetch;
+  let settle;
+  ui.window.fetch = (url, options) => url === '/api/tasks/ISSUE-001' && options.method === 'PATCH'
+    ? new Promise(resolve => { settle = () => resolve(original(url, options)); })
+    : original(url, options);
+  await ui.click('#task-rows [data-open="ISSUE-001"]');
+  const actions = [...ui.document.querySelectorAll('[data-archive="ISSUE-001"]')];
+  await ui.click('#detail-content [data-archive="ISSUE-001"]');
+  assert.ok(actions.every(action => action.disabled));
+  ui.conflict();
+  settle();
+  await tick();
+  assert.ok(actions.every(action => !action.disabled));
+  assert.equal(ui.rows().includes('ISSUE-001'), true);
+  assert.match(ui.$('toast').textContent, /이미 변경/);
+});
+
+test('archived completed and QA tickets stay in archive with their underlying status and no QA completion', async (t) => {
+  const ui = await setup(t, [
+    makeTask('QA-001', '보관한 QA', 'qa', 'todo', {is_archived: true}),
+    makeTask('DONE-001', '보관한 완료', 'task', 'done', {is_archived: true, resolution: '검증 완료'}),
+  ], 'http://127.0.0.1:8788/?ticket=QA-001');
+  assert.equal(ui.$('archive-filter').getAttribute('aria-pressed'), 'true');
+  assert.ok(ui.$('detail-content').querySelector('.badge.qa'));
+  assert.ok(ui.$('detail-content').querySelector('.badge.archived'));
+  assert.equal(ui.document.querySelector('[data-complete-qa="QA-001"]'), null);
+  await ui.click('[data-edit="QA-001"]');
+  assert.equal(ui.$('edit-queue').querySelector('[value="done"]').disabled, true);
+  assert.equal(ui.$('edit-queue').querySelector('[value="archived"]'), null);
+  await ui.click('#cancel-edit');
+  await ui.change('record-view', 'done');
+  assert.deepEqual(ui.rows(), []);
+  assert.equal(ui.document.querySelector('#metrics [data-queue="done"] strong').textContent, '0');
+  await ui.change('record-view', 'everything');
+  assert.deepEqual(ui.rows(), []);
+  await ui.click('#archive-filter');
+  assert.equal(ui.document.querySelector('[data-task-id="DONE-001"] .badge.done').textContent, '완료');
+  assert.ok(ui.document.querySelector('[data-task-id="DONE-001"] .badge.archived'));
 });
 
 test('connection failures leave existing records visible and display the error', async (t) => {
@@ -966,8 +1129,8 @@ test('connection failures leave existing records visible and display the error',
 });
 
 
-test('queue cards form one disjoint partition and exclude QA and issues from todo',async t=>{
-  const fixture=[
+test('archive is disjoint from each queue and the all-records view',async t=>{
+  const active=[
     makeTask('TASK-TODO','착수할 작업','task','todo'),
     makeTask('ISSUE-RUN','조사할 문제','issue','in_progress'),
     makeTask('QA-TODO','나중에 할 QA','qa','todo'),
@@ -976,9 +1139,12 @@ test('queue cards form one disjoint partition and exclude QA and issues from tod
     makeTask('TASK-WAIT','결정 대기','task','waiting_decision'),
     makeTask('TASK-RUN','구현 중','task','in_progress'),
     makeTask('DONE','완료 기록','qa','done'),
+  ];
+  const archived=[
+    ...active.map(task=>({...task,id:'ARCHIVE-'+task.id,is_archived:true})),
     makeTask('ARCHIVED','보관 기록','issue','archived'),
   ];
-  const ui=await setup(t,fixture);
+  const ui=await setup(t,[...active,...archived]);
   assert.equal(ui.$('category-filter'),null);
   assert.equal(ui.$('edit-category'),null);
   assert.equal(ui.$('edit-status'),null);
@@ -986,7 +1152,7 @@ test('queue cards form one disjoint partition and exclude QA and issues from tod
   for(const queue of ['todo','in_progress','issue','qa','waiting','done']) {
     await ui.change('search','일치하지않는검색어');await ui.change('priority-filter','P1');await ui.change('record-view','done');
     await ui.click(`#metrics [data-queue="${queue}"]`);
-    const expected=fixture.filter(task=>queueOf(task)===queue).map(task=>task.id);
+    const expected=active.filter(task=>queueOf(task)===queue).map(task=>task.id);
     assert.deepEqual(new Set(ui.rows()),new Set(expected));
     const card=ui.document.querySelector(`#metrics [data-queue="${queue}"]`);
     assert.equal(Number(card.querySelector('.metric-number').textContent),expected.length);
@@ -995,7 +1161,11 @@ test('queue cards form one disjoint partition and exclude QA and issues from tod
   }
   await ui.click('#metrics [data-queue="todo"]');assert.deepEqual(ui.rows(),['TASK-TODO']);
   await ui.change('record-view','done');assert.deepEqual(ui.rows(),['DONE']);
-  await ui.change('record-view','archived');assert.deepEqual(ui.rows(),['ARCHIVED']);
+  await ui.change('record-view','everything');
+  assert.deepEqual(new Set(ui.rows()),new Set(active.map(task=>task.id)));
+  await ui.click('#archive-filter');
+  assert.deepEqual(new Set(ui.rows()),new Set(archived.map(task=>task.id)));
+  assert.equal(Number(ui.$('archive-count').textContent),archived.length);
 });
 
 test('project API, CLI counts, status cards and clicked rows agree', {skip: !process.env.TACK_BOARD_PARITY_FIXTURE}, async (t) => {
@@ -1008,7 +1178,7 @@ test('project API, CLI counts, status cards and clicked rows agree', {skip: !pro
     await ui.click(`#metrics [data-queue="${queue}"]`);
     assert.equal(ui.rows().length, expected, queue);
     assert.equal(ui.$('result-count').textContent, `${expected}건`, queue);
-    const ids = fixture.tasks.filter(task => task.queue === queue).map(task => task.id).sort();
+    const ids = fixture.tasks.filter(task => !task.is_archived && task.queue === queue).map(task => task.id).sort();
     assert.deepEqual(ui.rows().sort(), ids, queue);
   }
 });
@@ -1024,7 +1194,7 @@ test('full task ID search finds an archived task instead of an open task referen
   await ui.change('priority-filter','P1');
   await ui.change('search',' local-0353 ');
   assert.deepEqual(ui.rows(),['LOCAL-0353']);
-  assert.equal(ui.$('record-view').value,'archived');
+  assert.equal(ui.$('archive-filter').getAttribute('aria-pressed'),'true');
   assert.equal(ui.$('category-filter'),null);
   assert.equal(ui.$('priority-filter').value,'');
   assert.equal(ui.$('result-count').textContent,'1건');
@@ -1095,7 +1265,7 @@ test('relation version conflict preserves the entered target and reports the fai
   assert.equal(ui.records[0].relations.length,0);
 });
 
-test('all-records view includes open, done and archived tasks with common filters',async t=>{
+test('all-records view includes open and done tasks and exact archived ID activates archive',async t=>{
   const ui=await setup(t,[
     makeTask('LOCAL-0001','공통 진행','task','todo'),
     makeTask('LOCAL-0002','공통 완료','decision','done',{resolution:'검증'}),
@@ -1103,18 +1273,20 @@ test('all-records view includes open, done and archived tasks with common filter
   ]);
   assert.deepEqual(ui.rows(),['LOCAL-0001']);
   await ui.change('record-view','everything');
-  assert.deepEqual(new Set(ui.rows()),new Set(['LOCAL-0001','LOCAL-0002','LOCAL-0003']));
+  assert.deepEqual(new Set(ui.rows()),new Set(['LOCAL-0001','LOCAL-0002']));
   assert.equal(ui.$('list-title').textContent,'전체 목록');
-  assert.equal(ui.$('result-count').textContent,'3건');
+  assert.equal(ui.$('result-count').textContent,'2건');
   await ui.change('area-filter','Scope 1');
-  assert.equal(ui.rows().length,3);
+  assert.equal(ui.rows().length,2);
   await ui.change('search','공통');
-  assert.equal(ui.rows().length,3);
+  assert.equal(ui.rows().length,2);
   await ui.change('search','LOCAL-0003');
   assert.deepEqual(ui.rows(),['LOCAL-0003']);
   assert.equal(ui.$('record-view').value,'everything');
+  assert.equal(ui.$('archive-filter').getAttribute('aria-pressed'),'true');
+  await ui.click('#archive-filter');
   await ui.change('search','');await ui.click('#refresh');
-  assert.equal(ui.rows().length,3);
+  assert.equal(ui.rows().length,2);
   assert.equal(ui.$('record-view').value,'everything');
   await ui.click('#metrics [data-queue="todo"]');
   assert.deepEqual(ui.rows(),['LOCAL-0001']);
@@ -1122,6 +1294,53 @@ test('all-records view includes open, done and archived tasks with common filter
   assert.equal(ui.$('list-title').textContent,'할 일');
 });
 
+test('archive chip restores the previous normal view and exits on explicit filter navigation', async (t) => {
+  const ui = await setup(t, [
+    makeTask('LOCAL-0001', '진행 중인 문제', 'issue', 'needs_recheck'),
+    makeTask('LOCAL-0002', '완료 작업', 'task', 'done', {resolution: '완료'}),
+    makeTask('LOCAL-0003', '보관 작업', 'task', 'done', {is_archived: true, resolution: '완료'}),
+    makeTask('API-001', '보관 API 요청', 'api', 'waiting_api', {is_archived: true}),
+  ]);
+  const showingArchive = () => ui.$('archive-filter').getAttribute('aria-pressed');
+  const selectedStatus = () => ui.$('metrics').querySelector('[aria-pressed="true"]')?.dataset.queue;
+  assert.deepEqual([...ui.$('record-view').options].map(option => option.value), ['all', 'everything', 'done']);
+  assert.equal(ui.$('archive-count').textContent, '2');
+  assert.equal(ui.$('metrics').querySelector('[data-queue="done"] strong').textContent, '1');
+  await ui.click('#metrics [data-queue="issue"]');
+  await ui.click('#archive-filter');
+  assert.equal(showingArchive(), 'true');
+  assert.equal(selectedStatus(), undefined);
+  assert.deepEqual(ui.rows(), ['API-001', 'LOCAL-0003']);
+  assert.equal(ui.$('record-view').value, 'all');
+  await ui.click('#archive-filter');
+  assert.equal(showingArchive(), 'false');
+  assert.equal(selectedStatus(), 'issue');
+  assert.deepEqual(ui.rows(), ['LOCAL-0001']);
+  await ui.change('record-view', 'done');
+  await ui.click('#archive-filter');
+  assert.equal(ui.$('record-view').value, 'done');
+  await ui.click('#archive-filter');
+  assert.equal(selectedStatus(), 'done');
+  assert.deepEqual(ui.rows(), ['LOCAL-0002']);
+  await ui.click('#archive-filter');
+  await ui.change('record-view', 'everything');
+  assert.equal(showingArchive(), 'false');
+  assert.deepEqual(ui.rows(), ['LOCAL-0001', 'LOCAL-0002']);
+  await ui.click('#archive-filter');
+  await ui.click('#metrics [data-queue="done"]');
+  assert.equal(showingArchive(), 'false');
+  assert.deepEqual(ui.rows(), ['LOCAL-0002']);
+  await ui.click('#archive-filter');
+  await ui.click('#api-only');
+  assert.equal(showingArchive(), 'true');
+  assert.equal(ui.$('archive-count').textContent, '1');
+  assert.deepEqual(ui.rows(), ['API-001']);
+  await ui.click('#reset-filters');
+  assert.equal(showingArchive(), 'false');
+  assert.equal(ui.$('record-view').value, 'all');
+  assert.equal(ui.$('archive-count').textContent, '2');
+  assert.deepEqual(ui.rows(), ['LOCAL-0001']);
+});
 
 test('API-only filter works across queues and closed records without restoring a classification axis',async t=>{
   const ui=await setup(t,[
@@ -1161,6 +1380,98 @@ test('API request marker is edited separately and survives a queue change',async
   ui.$('task-form').elements.is_api_request.checked=false;await ui.submit();
   assert.equal(ui.records.find(task=>task.id===created.id).is_api_request,false);
   assert.deepEqual(ui.rows(),['API-001']);
+});
+
+test('external request filtering uses the explicit issue URL and preserves the waiting queue', async t => {
+  const url = 'https://tracker.example.org/issues/REQ-124';
+  const ui = await setup(t, [
+    makeTask('API-001', '외부 등록한 요청', 'api', 'waiting_api'),
+    makeTask('API-002', '외부 참고 자료', 'api', 'waiting_api', {sources: [{label: '참고', url}]}),
+    makeTask('API-003', '지원하지 않는 링크', 'api', 'waiting_api', {external_issue_url: 'javascript:alert(1)'}),
+  ]);
+  await ui.click('#metrics [data-queue="waiting"]');
+  await ui.click('[data-open="API-001"]');
+  await ui.click('[data-edit="API-001"]');
+  ui.$('task-form').elements.external_issue_url.value = url;
+  await ui.submit();
+  assert.equal(ui.records[0].external_issue_url, url);
+  assert.equal(ui.records[0].queue, 'waiting');
+  assert.equal(ui.document.querySelector('#detail-content a[href^="https://tracker.example.org"]').href, url);
+  await ui.click('#close-detail');
+  await ui.click('#external-requested');
+  assert.deepEqual(ui.rows(), ['API-001']);
+  assert.match(ui.$('list-title').textContent, /외부 요청 완료.*대기/);
+  assert.match(ui.document.querySelector('#task-rows tr').textContent, /외부 요청 완료/);
+  await ui.change('search', 'API-002');
+  assert.equal(ui.$('external-requested').checked, false);
+  assert.deepEqual(ui.rows(), ['API-002']);
+  await ui.click('#external-requested');
+  await ui.click('#reset-filters');
+  assert.equal(ui.$('external-requested').checked, false);
+});
+
+test('ticket tags combine with status, API, external-request and archive filters', async (t) => {
+  const tag = 'BE API 수정 요청';
+  const key = tag.toLowerCase();
+  const url = 'https://tracker.example.org/issues/REQ-124';
+  const ui = await setup(t, [
+    makeTask('ISSUE-001', '조사할 요청', 'issue', 'needs_recheck', {tags: [tag]}),
+    makeTask('API-001', '답변 기다리는 요청', 'api', 'waiting_api', {tags: [key], external_issue_url: url}),
+    makeTask('API-002', tag, 'api', 'waiting_api', {external_issue_url: url}),
+    makeTask('API-003', '다른 태그의 요청', 'api', 'waiting_api', {tags: ['정책 확인'], external_issue_url: url}),
+    makeTask('API-004', '보관된 요청', 'api', 'done', {tags: [tag], external_issue_url: url, is_archived: true, resolution: '기록'}),
+  ]);
+  const [allTags, ...tagOptions] = [...ui.$('tag-filter').options].map(option => option.textContent);
+  assert.equal(allTags, '모든 태그');
+  assert.deepEqual(new Set(tagOptions), new Set([tag, '정책 확인']));
+  await ui.change('tag-filter', key);
+  assert.deepEqual(new Set(ui.rows()), new Set(['ISSUE-001', 'API-001']));
+  assert.equal(ui.document.querySelector('#metrics [data-queue="waiting"] .metric-number').textContent, '1');
+  await ui.click('#metrics [data-queue="issue"]');
+  assert.equal(ui.$('tag-filter').value, key);
+  assert.deepEqual(ui.rows(), ['ISSUE-001']);
+  await ui.click('#api-only');
+  await ui.click('#external-requested');
+  await ui.click('#metrics [data-queue="waiting"]');
+  assert.deepEqual(ui.rows(), ['API-001']);
+  await ui.click('#archive-filter');
+  assert.deepEqual(ui.rows(), ['API-004']);
+  assert.equal(ui.$('archive-count').textContent, '1');
+  await ui.change('search', 'API-002');
+  assert.equal(ui.$('tag-filter').value, '');
+  assert.equal(ui.$('archive-filter').getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(ui.rows(), ['API-002']);
+  await ui.change('tag-filter', key);
+  await ui.click('#reset-filters');
+  assert.equal(ui.$('tag-filter').value, '');
+  assert.deepEqual(new Set(ui.rows()), new Set(['ISSUE-001', 'API-001', 'API-002', 'API-003']));
+});
+
+test('the ticket editor saves, validates, and clears explicit tags without changing status', async (t) => {
+  const ui = await setup(t, [makeTask('API-001', '계약 답변 대기', 'api', 'waiting_api')]);
+  await ui.click('[data-open="API-001"]');
+  assert.equal(ui.$('detail-content').querySelector('.ticket-tag'), null);
+  await ui.click('[data-edit="API-001"]');
+  const tags = ui.$('task-form').elements.namedItem('tags');
+  tags.value = 'x'.repeat(49);
+  await ui.submit();
+  assert.match(ui.$('editor-error').textContent, /48자/);
+  assert.equal(ui.calls.some(call => call.method === 'PATCH'), false);
+  tags.value = '  BE API 수정 요청, <img src=x>  ';
+  await ui.submit();
+  assert.equal(ui.records[0].queue, 'waiting');
+  assert.equal(ui.records[0].status, 'waiting_api');
+  assert.deepEqual(ui.records[0].tags, ['BE API 수정 요청', '<img src=x>']);
+  assert.deepEqual([...ui.$('detail-content').querySelectorAll('.ticket-tag')].map(tag => tag.textContent), ui.records[0].tags);
+  assert.equal(ui.$('task-rows').querySelector('.ticket-tag').textContent, 'BE API 수정 요청');
+  assert.equal(ui.document.querySelector('img'), null);
+  await ui.click('[data-edit="API-001"]');
+  assert.equal(tags.value, 'BE API 수정 요청, <img src=x>');
+  tags.value = '';
+  await ui.submit();
+  assert.deepEqual(ui.records[0].tags, []);
+  assert.equal(ui.records[0].status, 'waiting_api');
+  assert.equal(ui.$('detail-content').querySelector('.ticket-tag'), null);
 });
 
 
