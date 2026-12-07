@@ -9,11 +9,16 @@
     partial: '일부 확인',
     not_applicable: '해당 없음',
   };
+  const qaReportStatuses = {...qaResults, flaky: '재시도 후 통과', skipped: '건너뜀', not_selected: '미선택', review_pending: '검토 대기'};
+  const qaReportKinds = {api: 'API 직접 검증', browser: '브라우저 UI', visual: '디자인 비교', manual: '수동 확인'};
+  const qaReportModes = {mock: 'Mock', real: '실데이터', manual: '수동'};
   const state = {
     tasks: [],
     mode: 'all',
     queue: '',
+    archivedOnly: false,
     selectedId: null,
+    detailOriginId: null,
     detailSequence: 0,
     detailVersion: null,
     detailRelationships: null,
@@ -23,20 +28,34 @@
     completing: null,
     completionInitial: '',
     saving: false,
+    archiving: new Set(),
     formInitial: '',
     loaded: false,
   };
   const $ = (id) => document.getElementById(id);
+  const detailPanel = $('detail-panel');
+  const tagFilter = $('tag-filter');
+  let detailBackdropPointer = null;
   const escape = (value) =>
     `${value ?? ''}`.replace(
       /[&<>"']/g,
       (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]
     );
-  const closed = (task) => task.queue === 'done' || task.queue === 'archived';
+  const isArchived = (task) => task.is_archived === true || task.queue === 'archived' || task.status === 'archived';
+  function externalIssueUrl(task) {
+    if (!/^https:\/\//i.test(task.external_issue_url || '')) return '';
+    try {
+      const url = new URL(task.external_issue_url);
+      return url.hostname && !url.username && !url.password ? url.href : '';
+    } catch {
+      return '';
+    }
+  }
+  const recordMode = (task) => isArchived(task) ? 'archived' : task.queue === 'done' ? 'done' : 'all';
   const missingDependencies = (task) =>
     task.blocked_by.filter((id) => state.tasks.find((item) => item.id === id)?.queue !== 'done');
   const actionable = (task) =>
-    ['todo', 'in_progress'].includes(task.queue) && !missingDependencies(task).length;
+    !isArchived(task) && ['todo', 'in_progress'].includes(task.queue) && !missingDependencies(task).length;
   const split = (value) => [
     ...new Set(
       value
@@ -46,6 +65,12 @@
     ),
   ];
   const badge = (value, labels) => `<span class="badge ${escape(value)}">${escape(labels[value] ?? value)}</span>`;
+  const taskTags = task => task.tags ?? [];
+  const hasTag = (task, key) => taskTags(task).some(tag => tag.toLowerCase() === key);
+  const taskBadges = (task) =>
+    (task.queue === 'archived' ? '' : badge(task.queue, queues)) +
+    (isArchived(task) ? '<span class="badge archived">보관</span>' : '') +
+    taskTags(task).map(tag => `<span class="badge ticket-tag">${escape(tag)}</span>`).join('');
   const date = (value) =>
     value
       ? new Intl.DateTimeFormat('ko-KR', {
@@ -88,12 +113,27 @@
 
   function render() {
     const apiOnly = $('api-only').checked;
+    const externalRequested = $('external-requested').checked;
+    const view = state.archivedOnly ? 'archived' : state.mode;
+    const tags = new Map();
+    for (const tag of state.tasks.flatMap(taskTags)) {
+      const key = tag.toLowerCase();
+      if (!tags.has(key)) tags.set(key, tag);
+    }
+    setOptions(tagFilter, Object.fromEntries([...tags].sort(([, a], [, b]) => a.localeCompare(b, 'ko'))), '모든 태그');
+    const selectedTag = tagFilter.value;
     $('metrics').setAttribute('aria-label', apiOnly ? 'API 요청 상태별 필터' : '작업 상태별 필터');
-    const scoped = state.tasks.filter(task => !apiOnly || task.is_api_request);
+    const scoped = state.tasks.filter(task =>
+      (!apiOnly || task.is_api_request) && (!externalRequested || externalIssueUrl(task)) &&
+      (!selectedTag || hasTag(task, selectedTag))
+    );
+    $('record-view').value = state.mode;
+    $('archive-filter').setAttribute('aria-pressed', state.archivedOnly);
+    $('archive-count').textContent = scoped.filter(isArchived).length;
     $('metrics').innerHTML = ['todo', 'in_progress', 'issue', 'qa', 'waiting', 'done']
       .map((queue) => {
-        const count = scoped.filter((task) => task.queue === queue).length;
-        const selected = queue === 'done' ? state.mode === 'done' : state.mode === 'all' && state.queue === queue;
+        const count = scoped.filter((task) => !isArchived(task) && task.queue === queue).length;
+        const selected = queue === 'done' ? view === 'done' : view === 'all' && state.queue === queue;
         return `<button class="metric ${queue}" data-queue="${queue}" aria-pressed="${selected}">${queues[queue]} <strong class="metric-number">${count}</strong></button>`;
       })
       .join('');
@@ -103,12 +143,8 @@
     const idSearch = /^[a-z][a-z0-9]*-\d{4,}$/i.test(search) || state.tasks.some((task) => task.id.toLocaleLowerCase() === search);
     const visible = scoped
       .filter((task) => {
-        if (state.mode === 'done' || state.mode === 'archived') {
-          if (task.queue !== state.mode) return false;
-        } else if (state.mode !== 'everything') {
-          if (closed(task)) return false;
-        }
-        if (state.queue && task.queue !== state.queue) return false;
+        if (view === 'everything' ? isArchived(task) : recordMode(task) !== view) return false;
+        if (view === 'all' && state.queue && task.queue !== state.queue) return false;
         if ($('area-filter').value && !task.areas.includes($('area-filter').value)) return false;
         if ($('priority-filter').value && task.priority !== $('priority-filter').value) return false;
         if (idSearch) return task.id.toLocaleLowerCase() === search;
@@ -118,11 +154,13 @@
             task.id,
             task.title,
             task.page_path,
+            task.external_issue_url,
             task.summary,
             task.detail,
             task.next_action,
             task.owner,
             ...task.areas,
+            ...taskTags(task),
             task.qa.steps,
             task.qa.expected,
           ]
@@ -137,10 +175,11 @@
           Number(actionable(b)) - Number(actionable(a)) ||
           a.id.localeCompare(b.id)
       );
-    $('list-title').textContent = state.mode === 'all' && state.queue
+    $('list-title').textContent = view === 'all' && state.queue
       ? queues[state.queue]
-      : ({all: '미완료 목록', everything: '전체 목록', done: '완료 기록', archived: '보관함'})[state.mode];
-    if (apiOnly) $('list-title').textContent = 'API 요청 · '+$('list-title').textContent;
+      : ({all: '미완료 목록', everything: '전체 목록', done: '완료 기록', archived: '보관함'})[view];
+    const activeFilters = [apiOnly && 'API 요청', externalRequested && '외부 요청 완료'].filter(Boolean);
+    if (activeFilters.length) $('list-title').textContent = [...activeFilters, $('list-title').textContent].join(' · ');
     $('result-count').textContent = `${visible.length}건`;
     $('task-rows').innerHTML = visible.length
       ? visible
@@ -149,8 +188,9 @@
               <td>
                 <button class="task-title" data-open="${escape(task.id)}">${escape(task.title)}</button>
                 <div class="task-meta"><span class="monospace">${escape(task.id)}</span>
-                  ${badge(task.queue, queues)}<span class="priority ${escape(task.priority)}">${escape(task.priority)}</span>
+                  ${taskBadges(task)}<span class="priority ${escape(task.priority)}">${escape(task.priority)}</span>
                   ${task.is_api_request ? '<span class="badge api">API 요청</span>' : ''}
+                  ${externalIssueUrl(task) ? '<span class="badge">외부 요청 완료</span>' : ''}
                 </div>
                 ${task.summary ? `<p class="task-excerpt">${escape(task.summary)}</p>` : ''}
                 ${task.page_path ? `<code class="task-page-path" title="${escape(task.page_path)}">${escape(task.page_path)}</code>` : ''}
@@ -161,7 +201,8 @@
                   ${task.parent_id ? `<button class="source-link" data-open="${escape(task.parent_id)}">상위 ${escape(task.parent_id)}</button>` : ''}
                   ${(task.relations || []).filter(link => link.type !== 'relates_to').map(link => `<button class="source-link" data-open="${escape(link.task_id)}">${escape(relationLabels[link.type])} ${escape(link.task_id)}</button>`).join('')}
                   ${missingDependencies(task).length ? `<span class="dependency-tag">· 선행 ${missingDependencies(task).length}건</span>` : ''}
-                  ${task.queue === 'qa' ? `<button class="button secondary task-row-qa" data-complete-qa="${escape(task.id)}" aria-label="${escape(task.id)} QA 완료 처리">QA 완료 처리</button>` : ''}
+                  ${!isArchived(task) && task.queue === 'qa' ? `<button class="button secondary task-row-qa" data-complete-qa="${escape(task.id)}" aria-label="${escape(task.id)} QA 완료 처리">QA 완료 처리</button>` : ''}
+                  ${!isArchived(task) && ['issue', 'waiting'].includes(task.queue) ? `<button type="button" class="button secondary task-row-archive" data-archive="${escape(task.id)}" aria-label="${escape(task.id)} 티켓 보관" ${state.archiving.has(task.id) ? 'disabled' : ''}>보관</button>` : ''}
                 </div>
               </td>
             </tr>`
@@ -180,26 +221,19 @@
     }
   }
 
-  function selectedTicketTitle() {
-    return $('task-rows').querySelector('.task-title[aria-current="true"]');
-  }
-
-  function titleInView(title) {
-    const bounds = title.getBoundingClientRect();
-    const list = $('ticket-list').getBoundingClientRect();
-    const scroller = $('ticket-list').querySelector('.table-scroll').getBoundingClientRect();
-    return bounds.top >= Math.max(0, list.top, scroller.top) &&
-      bounds.bottom <= Math.min(window.innerHeight, list.bottom, scroller.bottom);
-  }
-
   function searchChanged() {
     const query = $('search').value.trim().toLocaleLowerCase();
     const exact = state.tasks.find((task) => task.id.toLocaleLowerCase() === query);
     if (exact) {
-      if (state.mode !== 'everything') state.mode = closed(exact) ? exact.queue : 'all';
-      state.queue = '';
+      const view = recordMode(exact);
+      state.archivedOnly = view === 'archived';
+      if (!state.archivedOnly) {
+        if (state.mode !== 'everything') state.mode = view;
+        state.queue = '';
+      }
       if (!exact.is_api_request) $('api-only').checked = false;
-      $('record-view').value = state.mode;
+      if (!externalIssueUrl(exact)) $('external-requested').checked = false;
+      if (tagFilter.value && !hasTag(exact, tagFilter.value)) tagFilter.value = '';
       for (const id of ['area-filter', 'priority-filter']) $(id).value = '';
     }
     render();
@@ -538,6 +572,49 @@
     }
   }
 
+  function mountQaCases(id) {
+    const section = $('detail-content').querySelector('.ticket-qa-cases');
+    const results = section.querySelector('.ticket-qa-results');
+    const route = (path, fields) => {
+      const target = `${path}?${new URLSearchParams(fields)}`;
+      return escape(window.workUrl ? window.workUrl(target) : target);
+    };
+    const catalog = route('/qa', {qa: 'cases', ticket: id});
+    let loading = false;
+    const load = async () => {
+      if (loading) return;
+      loading = true;
+      results.setAttribute('aria-busy', 'true');
+      try {
+        const data = await request(`/api/qa/cases?${new URLSearchParams({ticket: id, limit: '5'})}`);
+        if (!section.isConnected) return;
+        results.innerHTML = (data.cases.length ? `<ul class="ticket-qa-list">${data.cases.map(item => `
+          <li><a href="${route('/qa', {qa: 'cases', ticket: id, case: item.caseId})}">${escape(item.title)}</a>
+            <span class="muted">${escape(item.caseId)} · 버전 ${escape(item.version)}</span>
+            ${item.latestResults?.length ? `<ul>${item.latestResults.map(result => `
+              <li><a class="source-link" href="${route('/qa', {qa: 'runs', run: result.runId, report: 'detail', case: item.caseId})}">${escape(qaReportKinds[result.kind] || result.kind)} · ${escape(qaReportModes[result.mode] || result.mode)} · ${escape(qaReportStatuses[result.status] || result.status)}</a>
+                ${result.target ? `<span class="muted">${escape(result.target)}</span>` : ''}</li>`).join('')}</ul>` : '<p class="muted">수집된 실행 결과가 없습니다.</p>'}
+          </li>`).join('')}</ul>` : '<p class="muted">이 티켓에 연결된 케이스가 없습니다.</p>') +
+          `<a class="source-link" href="${catalog}">관련 케이스 목록 · ${escape(data.total)}건</a>`;
+      } catch (error) {
+        if (!section.isConnected) return;
+        results.innerHTML = `<p class="banner error" role="alert">${escape(error.message)}</p>
+          <button type="button" class="button secondary">다시 불러오기</button>
+          <a class="source-link" href="${catalog}">관련 케이스 목록</a>`;
+        results.querySelector('button').addEventListener('click', load);
+      } finally {
+        loading = false;
+        results.removeAttribute('aria-busy');
+      }
+    };
+    const onToggle = () => {
+      if (!section.open) return;
+      section.removeEventListener('toggle', onToggle);
+      load();
+    };
+    section.addEventListener('toggle', onToggle);
+  }
+
   function updateTicketUrl(id) {
     const url = new URL(location.href);
     if (id) url.searchParams.set('ticket', id);
@@ -545,37 +622,44 @@
     if (url.href !== location.href) history.replaceState(history.state, '', url);
   }
 
+  function setDetailFullscreen(expanded) {
+    $('detail-panel').toggleAttribute('data-fullscreen', expanded);
+    const button = $('toggle-detail-view');
+    button.setAttribute('aria-pressed', String(expanded));
+    button.textContent = expanded ? '드로어로 돌아가기' : '전체 화면으로 열기';
+  }
+
   function closeDetail({restoreFocus = true} = {}) {
-    const id = state.selectedId;
-    if (!id) return;
+    if (!state.selectedId) return;
+    const originId = state.detailOriginId;
+    const panel = $('detail-panel');
+    detailBackdropPointer = null;
     state.detailSequence++;
     state.detailVersion = null;
     state.detailRelationships = null;
     state.refreshTaskMap = null;
     state.selectedId = null;
-    const selectedTitle = selectedTicketTitle();
-    $('workspace-layout').removeAttribute('data-ticket-open');
-    $('detail-header').hidden = true;
-    $('detail-content').hidden = true;
+    state.detailOriginId = null;
+    if (panel.open) panel.close();
+    setDetailFullscreen(false);
     $('detail-content').removeAttribute('aria-busy');
     $('detail-content').replaceChildren();
-    $('detail-empty').hidden = false;
     markSelectedTicket();
     updateTicketUrl(null);
     if (restoreFocus) {
-      (selectedTitle ?? $('search')).focus({preventScroll: Boolean(selectedTitle && titleInView(selectedTitle))});
+      const origin = [...$('task-rows').querySelectorAll('.task-title')].find(title => title.dataset.open === originId);
+      (origin ?? $('search')).focus({preventScroll: true});
     }
   }
 
-  async function openDetail(id, {focus = true} = {}) {
+  async function openDetail(id, {focus = true, originId = id} = {}) {
     const sequence = ++state.detailSequence;
-    const switching = state.selectedId !== id;
+    const panel = $('detail-panel');
+    const opening = !panel.open;
+    const switching = opening || state.selectedId !== id;
     const content = $('detail-content');
+    if (opening) state.detailOriginId = originId;
     state.selectedId = id;
-    $('workspace-layout').setAttribute('data-ticket-open', '');
-    $('detail-header').hidden = false;
-    $('detail-empty').hidden = true;
-    content.hidden = false;
     $('detail-id').textContent = id;
     $('copy-detail-status').textContent = '';
     updateTicketUrl(id);
@@ -585,14 +669,11 @@
       state.detailRelationships = null;
       state.refreshTaskMap = null;
       content.innerHTML = '<h2 id="detail-title">불러오는 중…</h2>';
-      $('detail-panel').scrollTop = 0;
-      const title = selectedTicketTitle();
-      if (title && getComputedStyle($('ticket-list')).display !== 'none' && !titleInView(title)) {
-        title.scrollIntoView?.({block: 'nearest'});
-      }
     }
     content.setAttribute('aria-busy', 'true');
-    if (focus) $('detail-id').focus();
+    if (opening) panel.showModal();
+    if (switching) panel.scrollTop = 0;
+    if (focus) $('detail-id').focus({preventScroll: true});
     try {
       const { task, history, relationships = {items:[],counts:{}} } = await request(`/api/tasks/${encodeURIComponent(id)}`);
       if (sequence !== state.detailSequence) return;
@@ -617,18 +698,20 @@
             : `<button class="source-link" data-source-index="${index}">${escape(source.label)} ↗</button>`
         )
         .join('');
+      const issueUrl = externalIssueUrl(task);
       content.innerHTML = `
         <h2 id="detail-title">${escape(task.title)}</h2>
         <div class="detail-badges">
-          ${badge(task.queue, queues)}<span class="priority ${escape(task.priority)}">${escape(task.priority)}</span>
+          ${taskBadges(task)}<span class="priority ${escape(task.priority)}">${escape(task.priority)}</span>
           ${task.is_api_request ? '<span class="badge api">API 요청</span>' : ''}
+          ${issueUrl ? '<span class="badge">외부 요청 완료</span>' : ''}
         </div>
         ${task.summary ? `<p class="detail-summary">${escape(task.summary)}</p>` : ''}
         <div class="detail-actions">
-          ${task.queue === 'qa' ? `<button class="button primary" data-complete-qa="${escape(id)}">QA 완료 처리</button>` : ''}
-          <button class="button ${task.queue === 'qa' ? 'secondary' : 'primary'}" data-edit="${escape(id)}">내용·상태 수정</button>
+          ${!isArchived(task) && task.queue === 'qa' ? `<button class="button primary" data-complete-qa="${escape(id)}">QA 완료 처리</button>` : ''}
+          ${task.queue === 'archived' ? '' : `<button class="button ${task.queue === 'qa' && !isArchived(task) ? 'secondary' : 'primary'}" data-edit="${escape(id)}">내용·상태 수정</button>`}
           ${task.queue === 'issue' || task.category === 'issue' ? '<button class="button secondary" data-copy-task>에이전트용 복사</button>' : ''}
-          <button class="button secondary" data-archive="${escape(id)}">${task.queue === 'archived' ? '보관 해제' : '보관'}</button>
+          <button type="button" class="button secondary" data-archive="${escape(id)}" ${state.archiving.has(id) ? 'disabled' : ''}>${isArchived(task) ? '보관 해제' : '티켓 보관'}</button>
         </div>
         <div class="detail-facts">
           <div><span>영역</span><strong>${escape(task.areas.join(' · ') || '공통')}</strong></div>
@@ -637,6 +720,7 @@
           <div><span>확인 근거</span><strong>${escape(task.verification || '미기록')}</strong></div>
         </div>
         <section class="detail-page-path"><h3>페이지 경로</h3><code>${escape(task.page_path || '미기록')}</code></section>
+        ${issueUrl ? `<section class="detail-section"><h3>외부 요청</h3><a class="source-link" href="${escape(issueUrl)}" target="_blank" rel="noopener noreferrer">외부 이슈 열기 ↗</a></section>` : ''}
         ${section('다음 할 일', task.next_action)}
         ${section('상세 / 현재 제약', task.detail)}
         ${section('완료·확인 기준', task.acceptance)}
@@ -647,12 +731,16 @@
           <div class="task-map-content"></div>
         </details>
         ${relationshipSection(task, relationships)}
+        <details class="detail-section ticket-qa-cases">
+          <summary>관련 QA 케이스 · 최근 결과</summary><div class="ticket-qa-results" aria-live="polite"></div>
+        </details>
         ${sources ? `<section class="detail-section"><h3>근거 문서·티켓</h3><div class="source-list">${sources}</div></section>` : ''}
         <section class="detail-section">
           <h3>변경 이력 <span class="muted">버전 ${task.version}</span></h3>
           <ol class="history">${history.map((item) => `<li>${escape(date(item.created_at))} · ${item.action === 'created' ? '등록' : '수정'}<p>${escape(item.note || '기록 업데이트')}</p></li>`).join('')}</ol>
         </section>`;
       state.refreshTaskMap = mountTaskMap(id);
+      mountQaCases(id);
       $('detail-content')
         .querySelectorAll('[data-source-index]')
         .forEach((button) =>
@@ -862,10 +950,13 @@
     $('editor-title').textContent = task ? `${task.id} 수정` : '항목 추가';
     $('editor-error').hidden = true;
     const fields = $('task-form').elements;
+    const completedOption = fields.namedItem('queue').querySelector('[value="done"]');
+    completedOption.disabled = Boolean(task?.category === 'qa' && isArchived(task) && task.queue !== 'done');
     if (task) {
       for (const key of [
         'title',
         'page_path',
+        'external_issue_url',
         'summary',
         'detail',
         'next_action',
@@ -880,17 +971,18 @@
       ])
         fields.namedItem(key).value = task[key] ?? '';
       for (const key of ['areas', 'blocked_by']) fields.namedItem(key).value = task[key].join(', ');
+      fields.namedItem('tags').value = taskTags(task).join(', ');
       fields.namedItem('sources').value = task.sources
         .map((source) => `${source.label} | ${source.url || source.path || ''}`)
         .join('\n');
       for (const [key, value] of Object.entries(task.qa)) fields.namedItem(`qa_${key}`).value = value;
     } else {
-      fields.namedItem('queue').value = state.queue || 'todo';
+      fields.namedItem('queue').value = (!state.archivedOnly && state.queue) || 'todo';
     }
     fields.namedItem('is_api_request').checked = task ? task.is_api_request === true : $('api-only').checked;
     fields.namedItem('parent_id').value = task?.parent_id || parentId || '';
     if (parentId) { fields.namedItem('queue').value = 'todo'; $('editor-title').textContent = parentId+' 하위 작업 만들기'; }
-    $('qa-fields').hidden = fields.namedItem('queue').value !== 'qa' && !(task?.category === 'qa' && ['done','archived'].includes(fields.namedItem('queue').value));
+    $('qa-fields').hidden = fields.namedItem('queue').value !== 'qa' && !(task?.category === 'qa' && fields.namedItem('queue').value === 'done');
     state.formInitial = formSignature();
     $('editor').showModal();
     fields.namedItem('title').focus();
@@ -904,7 +996,7 @@
 
   function openQaCompletion(id) {
     const task = state.tasks.find((item) => item.id === id);
-    if (!task || task.queue !== 'qa') return;
+    if (!task || task.queue !== 'qa' || isArchived(task)) return;
     state.completing = task;
     $('qa-completion-form').reset();
     $('qa-completion-task').textContent = `${task.id} · ${task.title}`;
@@ -990,6 +1082,7 @@
     for (const key of [
       'title',
       'page_path',
+      'external_issue_url',
       'summary',
       'detail',
       'next_action',
@@ -1007,6 +1100,13 @@
     payload.is_api_request = form.has('is_api_request');
     payload.parent_id = form.get('parent_id').trim().toUpperCase();
     payload.areas = split(form.get('areas'));
+    payload.tags = split(form.get('tags'));
+    if (payload.tags.length > 20 || payload.tags.some(tag => [...tag].length > 48)) {
+      $('editor-error').textContent = '태그는 20개까지, 각 태그는 48자까지 입력할 수 있습니다.';
+      $('editor-error').hidden = false;
+      $('task-form').elements.namedItem('tags').focus();
+      return;
+    }
     payload.blocked_by = split(form.get('blocked_by'));
     payload.sources = form
       .get('sources')
@@ -1052,71 +1152,102 @@
     }
   }
 
-  async function archive(id) {
+  async function archive(button) {
+    const id = button.dataset.archive;
     const task = state.tasks.find((item) => item.id === id);
-    if (
-      !task ||
-      !window.confirm(
-        task.queue === 'archived'
-          ? '재확인 필요 상태로 보관을 해제할까요?'
-          : '보관함으로 이동할까요? 기록과 이력은 유지됩니다.'
-      )
-    )
-      return;
+    if (!task || state.archiving.has(id)) return;
+    const restore = isArchived(task);
+    if (!window.confirm(restore
+      ? '보관을 해제할까요? 기존 상태의 목록에 다시 표시됩니다.'
+      : '이 티켓을 보관할까요? 상태와 기록은 유지됩니다.')) return;
+    const row = button.closest('tr[data-task-id]');
+    const neighbor = (row?.nextElementSibling || row?.previousElementSibling)?.dataset.taskId;
+    const focusWasOnAction = document.activeElement === button;
+    const matchingButtons = () => [...document.querySelectorAll('[data-archive]')].filter(action => action.dataset.archive === id);
+    state.archiving.add(id);
+    matchingButtons().forEach(action => { action.disabled = true; });
     try {
-      const result = await request(`/api/tasks/${id}`, {
+      const {task: saved} = await request(`/api/tasks/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         body: JSON.stringify({
           version: task.version,
-          queue: task.queue === 'archived' ? (task.category === 'qa' ? 'qa' : 'issue') : 'archived',
-          note: task.queue === 'archived' ? '보관 해제' : '보관함으로 이동',
+          is_archived: !restore,
+          note: restore ? '보관 해제' : '보관함으로 이동',
         }),
       });
       state.taskWriteSequence++;
-      state.tasks = state.tasks.map((item) => (item.id === id ? result.task : item));
-      render();
-      if (state.selectedId === id) await openDetail(id);
-      toast('상태를 저장했습니다.');
+      state.tasks = state.tasks.map(item => item.id === id && item.version <= saved.version ? saved : item);
+      searchChanged();
+      if (state.selectedId === id) await openDetail(id, {focus: false});
+      toast(restore ? '보관을 해제했습니다. 기존 상태가 유지되었습니다.' : '티켓을 보관했습니다.');
     } catch (error) {
       toast(error.message);
+    } finally {
+      state.archiving.delete(id);
+      const actions = matchingButtons();
+      actions.forEach(action => { action.disabled = false; });
+      if (focusWasOnAction && (document.activeElement === document.body || document.activeElement === button)) {
+        const match = actions.find(action => Boolean(action.closest('tr[data-task-id]')) === Boolean(row));
+        const titles = [...$('task-rows').querySelectorAll('.task-title')];
+        const fallback = row
+          ? titles.find(title => title.dataset.open === id) || titles.find(title => title.dataset.open === neighbor) || $('search')
+          : $('detail-id');
+        (match || fallback).focus({preventScroll: true});
+      }
     }
   }
 
-  setOptions($('edit-queue'), queues);
+  setOptions($('edit-queue'), Object.fromEntries(Object.entries(queues).filter(([queue]) => queue !== 'archived')));
   setOptions($('edit-qa-result'), qaResults);
   document.addEventListener('click', (event) => {
     const button = event.target.closest('[data-queue], [data-open], [data-edit], [data-archive], [data-complete-qa]');
-    if (!button) return;
+    if (!button) {
+      const row = event.target.closest('#task-rows tr[data-task-id]');
+      if (!row || event.target.closest('a, button, input, select, textarea, [contenteditable]')) return;
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(row)) return;
+      openDetail(row.dataset.taskId);
+      return;
+    }
     if (button.dataset.queue) {
       const queue = button.dataset.queue;
+      state.archivedOnly = false;
       state.mode = queue === 'done' ? 'done' : 'all';
-      $('record-view').value = state.mode;
       for (const id of ['search', 'area-filter', 'priority-filter']) $(id).value = '';
       state.queue = queue === 'done' ? '' : queue;
       render();
       if (event.detail === 0) $('metrics').querySelector(`[data-queue="${queue}"]`)?.focus({preventScroll: true});
-    } else if (button.dataset.open) openDetail(button.dataset.open);
+    } else if (button.dataset.open) {
+      openDetail(button.dataset.open, {originId: button.closest('[data-task-id]')?.dataset.taskId});
+    }
     else if (button.dataset.completeQa) openQaCompletion(button.dataset.completeQa);
     else if (button.dataset.edit) openEditor(button.dataset.edit);
-    else if (button.dataset.archive) archive(button.dataset.archive);
+    else if (button.dataset.archive) archive(button);
   });
-  for (const id of ['search', 'area-filter', 'priority-filter'])
+  for (const id of ['search', 'area-filter', 'priority-filter', 'tag-filter'])
     $(id).addEventListener(id === 'search' ? 'input' : 'change', id === 'search' ? searchChanged : render);
   $('api-only').addEventListener('change', () => {
     state.queue = '';
     render();
   });
+  $('archive-filter').addEventListener('click', () => {
+    state.archivedOnly = !state.archivedOnly;
+    render();
+  });
+  $('external-requested').addEventListener('change', render);
   $('reset-filters').addEventListener('click', () => {
     $('api-only').checked = false;
-    for (const id of ['search', 'area-filter', 'priority-filter']) $(id).value = '';
+    $('external-requested').checked = false;
+    for (const id of ['search', 'area-filter', 'priority-filter', 'tag-filter']) $(id).value = '';
     state.mode = 'all';
     state.queue = '';
-    $('record-view').value = 'all';
+    state.archivedOnly = false;
     render();
   });
   $('record-view').addEventListener('change', () => {
     state.mode = $('record-view').value;
     state.queue = '';
+    state.archivedOnly = false;
     render();
   });
   $('add-task').addEventListener('click', () => openEditor());
@@ -1248,9 +1379,37 @@
       if (sequence === state.detailSequence) status.textContent = '복사 실패';
     }
   });
-  $('close-detail').addEventListener('click', closeDetail);
+  $('close-detail').addEventListener('click', () => closeDetail());
+  $('toggle-detail-view').addEventListener('click', () => {
+    setDetailFullscreen(!$('detail-panel').hasAttribute('data-fullscreen'));
+  });
+  function isDetailBackdrop(event) {
+    // Native dialogs also target the panel for backdrop clicks and clicks on its padding.
+    if (event.target !== detailPanel || !detailPanel.open || detailPanel.hasAttribute('data-fullscreen') ||
+        document.querySelector('dialog[open]:not(#detail-panel)')) return false;
+    const {left, right, top, bottom} = detailPanel.getBoundingClientRect();
+    return event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom;
+  }
+  detailPanel.addEventListener('pointerdown', (event) => {
+    detailBackdropPointer = event.button === 0 && event.isPrimary !== false && isDetailBackdrop(event)
+      ? event.pointerId : null;
+  });
+  detailPanel.addEventListener('pointercancel', () => { detailBackdropPointer = null; });
+  detailPanel.addEventListener('click', (event) => {
+    const pointer = detailBackdropPointer;
+    detailBackdropPointer = null;
+    if (pointer != null && (event.pointerId === undefined || event.pointerId === pointer) &&
+        event.button === 0 && isDetailBackdrop(event)) closeDetail();
+  });
+  detailPanel.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    closeDetail();
+  });
+  detailPanel.addEventListener('close', () => {
+    if (!detailPanel.open) closeDetail();
+  });
   $('edit-queue').addEventListener('change', () => {
-    $('qa-fields').hidden = $('edit-queue').value !== 'qa' && !(state.editing?.category === 'qa' && ['done','archived'].includes($('edit-queue').value));
+    $('qa-fields').hidden = $('edit-queue').value !== 'qa' && !(state.editing?.category === 'qa' && $('edit-queue').value === 'done');
   });
   $('close-editor').addEventListener('click', closeEditor);
   $('cancel-edit').addEventListener('click', closeEditor);
@@ -1274,12 +1433,7 @@
   });
   $('qa-completion-form').addEventListener('submit', completeQa);
   document.addEventListener('keydown', (event) => {
-    if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
-    if (event.key === 'Escape' && state.selectedId && $('detail-panel').contains(event.target)) {
-      event.preventDefault();
-      closeDetail();
-      return;
-    }
+    if (event.defaultPrevented || document.querySelector('dialog[open]:not(#detail-panel)')) return;
     if (
       event.key === '/' &&
       !event.altKey && !event.ctrlKey && !event.metaKey &&
@@ -1288,9 +1442,7 @@
       !event.target.closest?.('[contenteditable]:not([contenteditable="false"])')
     ) {
       event.preventDefault();
-      if (state.selectedId && getComputedStyle($('ticket-list')).display === 'none') {
-        closeDetail({restoreFocus: false});
-      }
+      if ($('detail-panel').open) closeDetail({restoreFocus: false});
       $('search').focus();
     }
   });
@@ -1309,9 +1461,10 @@
     const id = new URLSearchParams(location.search).get('ticket');
     const ticket = state.tasks.find(task => task.id === id);
     if (!ticket || state.selectedId) return;
-    if (closed(ticket)) {
-      state.mode = ticket.queue;
-      $('record-view').value = state.mode;
+    const view = recordMode(ticket);
+    if (view !== 'all') {
+      state.archivedOnly = view === 'archived';
+      if (!state.archivedOnly) state.mode = view;
       render();
     }
     openDetail(ticket.id);

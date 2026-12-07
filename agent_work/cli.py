@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from .projects import by_id, git_value, projects, resolve
 from .store import BoardError, Store, CATEGORIES, STATUSES, TEXT_FIELDS
-from .worklists import QUEUES
+from .worklists import QUEUES, is_archived, queue_bucket, status_bucket
 
 
 def emit(value):
@@ -22,8 +22,7 @@ def write_result(result, full, key='task'):
     if full:
         return result
     keys = ('id', 'version', 'queue' if key == 'task' else 'status', 'updated_at')
-    if key == 'session':
-        keys += ('task_id',)
+    keys += ('task_id',) if key == 'session' else ('is_archived',)
     return {key: fields(result[key], keys)}
 
 
@@ -86,11 +85,13 @@ def parser():
     status=sub.add_parser('status'); status.add_argument('--all',action='store_true')
     status.add_argument('--full',action='store_true',help='기존 상세 목록 출력')
     status.add_argument('--api-only',action='store_true',help='API 요청 항목만 조회')
+    status.add_argument('--external-requested',action='store_true',help='외부 이슈 URL이 등록된 티켓만 조회')
+    status.add_argument('--tag',type=str.strip,help='이름이 정확히 일치하는 태그만 조회 (대소문자 구분 없음)')
     status.add_argument('--queue',type=lambda value: choices(value,QUEUES),help='업무 목록 · 쉼표 구분')
     status.add_argument('--status',type=lambda value: choices(value, STATUSES),help=argparse.SUPPRESS)
     status.add_argument('--category',type=lambda value: choices(value, CATEGORIES),help=argparse.SUPPRESS)
     status.add_argument('--search',help='ID·제목·작업 내용에서 대소문자 구분 없이 검색')
-    status.add_argument('--limit',type=positive,default=10)
+    status.add_argument('--limit',type=positive,default=3)
     status.add_argument('--offset',type=offset,default=0)
     search=sub.add_parser('search',help='작업·결정·검증·체크포인트 검색')
     search.add_argument('query');search.add_argument('--limit',type=positive,default=5)
@@ -111,6 +112,23 @@ def parser():
     task_map = sub.add_parser('map', help='티켓의 코드 영향 범위와 화면 흐름').add_subparsers(dest='map_action', required=True)
     task_map.add_parser('show').add_argument('task_id')
     map_set = task_map.add_parser('set');map_set.add_argument('task_id');map_set.add_argument('--json',dest='input',required=True)
+    qa = sub.add_parser('qa', help='QA 케이스와 실행 보고서').add_subparsers(dest='qa_action', required=True)
+    qa_import = qa.add_parser('import', help='버전이 지정된 QA 결과 JSON 가져오기')
+    qa_import.add_argument('path', help='QA 결과 JSON 파일 또는 표준 입력(-)')
+    qa_import.add_argument('--evidence-root', type=Path, help='스크린샷 참조가 가리키는 로컬 산출물 폴더')
+    qa_classify = qa.add_parser('classify', help='실행에 포함된 QA 케이스 버전의 업무 영역 기록')
+    qa_classify.add_argument('run_id')
+    qa_classify.add_argument('path', help='업무 영역 분류 JSON 배열 파일 또는 표준 입력(-)')
+    qa_cases = qa.add_parser('cases')
+    qa_cases.add_argument('--case'); qa_cases.add_argument('--ticket'); qa_cases.add_argument('--search', default='')
+    qa_runs = qa.add_parser('runs')
+    qa_report = qa.add_parser('report')
+    qa_report.add_argument('run_id'); qa_report.add_argument('--case'); qa_report.add_argument('--detail', action='store_true')
+    for field in ('area', 'status', 'kind', 'mode'):
+        qa_report.add_argument(f'--{field}')
+    for command in (qa_cases, qa_runs, qa_report):
+        command.add_argument('--limit', type=positive, default=25)
+        command.add_argument('--offset', type=offset, default=0)
     task=sub.add_parser('task').add_subparsers(dest='action',required=True)
     add=task.add_parser('add'); add.add_argument('title'); add.add_argument('--category',default='task',help=argparse.SUPPRESS); add.add_argument('--page',type=str.strip,help='UI 페이지 경로 또는 http(s) 주소'); add.add_argument('--api-request',action='store_true',help='API 요청 표식'); add.add_argument('--parent',help='상위 작업 ID'); add.add_argument('--queue',choices=sorted(QUEUES),help='업무 목록'); add.add_argument('--json',dest='input')
     show=task.add_parser('show'); show.add_argument('id');show.add_argument('--full',action='store_true');show.add_argument('--section')
@@ -132,6 +150,11 @@ def parser():
     document.add_parser('list')
     show_document=document.add_parser('show'); show_document.add_argument('key')
     import_document=document.add_parser('import'); import_document.add_argument('path'); import_document.add_argument('--kind',default='work',choices=['work','session','legacy_global'])
+    allow_document=document.add_parser('allow',help='현재 프로젝트에서 외부 근거 파일 미리보기 허용')
+    allow_document.add_argument('path'); allow_document.add_argument('--directory',action='store_true',help='선택한 폴더 아래의 문서 허용')
+    revoke_document=document.add_parser('revoke',help='현재 프로젝트의 외부 미리보기 권한 해제')
+    revoke_document.add_argument('path')
+    document.add_parser('allowed',help='현재 프로젝트의 외부 미리보기 허용 경로 조회')
     sub.add_parser('backup')
     dash=sub.add_parser('dashboard'); dash.add_argument('--port',type=int,default=8788)
     migrate=sub.add_parser('migrate'); migrate.add_argument('--board',type=Path,required=True)
@@ -187,8 +210,9 @@ def run(args):
     if args.command=='migrate':
         from .migration import migrate
         return emit(migrate(project,args.board,args.notes,args.active_note))
-    readonly=args.command in {'status','resume','sessions','doctor','usage','search'} or (args.command=='record' and args.record_action!='add') or (args.command=='document' and args.document_action!='import') or (args.command=='task' and args.action in {'show','relations'})
+    readonly=args.command in {'status','resume','sessions','doctor','usage','search'} or (args.command=='record' and args.record_action!='add') or (args.command=='document' and args.document_action in {'list','show','allowed'}) or (args.command=='task' and args.action in {'show','relations'})
     if args.command == 'map' and args.map_action == 'show':readonly=True
+    if args.command == 'qa' and args.qa_action not in {'import', 'classify'}:readonly=True
     from .project_lifecycle import read
     if not readonly and args.command!='dashboard' and read(project['db_path'])['status']=='archived':raise BoardError('보관 프로젝트는 읽기 전용입니다. project restore로 복원해주세요.',409)
     store=Store(project['db_path'],readonly=readonly)
@@ -204,10 +228,28 @@ def run(args):
         if args.map_action == 'show':
             return emit(get_map(store, project['workspace'], args.task_id))
         return emit(set_map(store, project['workspace'], args.task_id, payload(args.input)))
+    if args.command == 'qa':
+        from .qa_reports import classify_cases, import_run, list_cases, list_runs, load_import, report
+        if args.qa_action in {'import', 'classify'}:
+            data = load_import(args.path, getattr(sys.stdin, 'buffer', sys.stdin))
+            if args.qa_action == 'classify':
+                return emit(classify_cases(store, args.run_id, data))
+            return emit(import_run(store, data, args.evidence_root))
+        if args.qa_action == 'cases':
+            return emit(list_cases(store, case=args.case, ticket=args.ticket, query=args.search,
+                                   limit=args.limit, offset=args.offset))
+        if args.qa_action == 'runs':
+            return emit(list_runs(store, limit=args.limit, offset=args.offset))
+        return emit(report(store, args.run_id, case=args.case, view='detail' if args.detail else 'summary',
+                           area=args.area, status=args.status, kind=args.kind, mode=args.mode,
+                           limit=args.limit, offset=args.offset))
     if args.command=='document':
         if args.document_action=='list': return emit({'documents':store.documents()})
         if args.document_action=='import': return emit(store.archive_document(args.path,args.kind))
-        from .documents import source_document
+        from .documents import allowed_sources, change_source_permission, source_document
+        if args.document_action=='allowed':return emit(allowed_sources(store))
+        if args.document_action=='allow':return emit(change_source_permission(store,args.path,directory=args.directory))
+        if args.document_action=='revoke':return emit(change_source_permission(store,args.path,revoke=True))
         return emit(source_document(store,project,args.key if not args.key.startswith('DOC-') else 'archive:'+args.key))
     if args.command=='usage':
         from .usage import Usage
@@ -227,30 +269,38 @@ def run(args):
     if args.command=='status':
         tasks=store.all() if args.full or args.search else records.heads()
         if args.queue:
-            tasks=[t for t in tasks if t['queue'] in args.queue]
+            tasks=[t for t in tasks if queue_bucket(t) in args.queue]
         elif args.status:
-            tasks=[t for t in tasks if t['status'] in args.status]
+            tasks=[t for t in tasks if status_bucket(t) in args.status]
         elif not args.all:
-            tasks=[t for t in tasks if t['status'] not in {'done','archived'}]
+            tasks=[t for t in tasks if queue_bucket(t) not in {'done','archived'}]
         if args.category:
             tasks=[t for t in tasks if t['category'] in args.category]
         if args.api_only:
             tasks=[t for t in tasks if t['is_api_request']]
+        if args.external_requested:
+            tasks=[t for t in tasks if t['external_issue_url']]
+        if args.tag is not None:
+            if not args.tag:
+                raise BoardError('조회할 태그 이름을 입력해주세요.')
+            tag=args.tag.casefold()
+            tasks=[t for t in tasks if any(value.casefold()==tag for value in t['tags'])]
         if args.search:
             term=args.search.casefold()
             tasks=[t for t in tasks if any(term in t[key].casefold() for key in TEXT_FIELDS | {'id'})]
         sessions=store.sessions(args.all)
-        if args.api_only or args.queue or args.status or args.category or args.search:
+        if args.api_only or args.external_requested or args.tag is not None or args.queue or args.status or args.category or args.search:
             ids={t['id'] for t in tasks}
             sessions=[r for r in sessions if r['task_id'] in ids]
-        task_keys=('id','title','queue','is_api_request','version','blocked_by')
+        task_keys=('id','title','queue','is_api_request','is_archived','version','blocked_by')
         session_keys=('id','task_id','status','branch','version','updated_at')
         if args.full:
-            return emit({'project':project,'tasks':[fields(t,task_keys+('page_path','category','status','next_action',)) for t in tasks],
+            return emit({'project':project,'tasks':[fields(t,task_keys+('page_path','external_issue_url','category','status','next_action','tags')) for t in tasks],
                          'sessions':[fields(r,('id','task_id','status','branch','next_action','updated_at')) for r in sessions]})
-        counts={queue:sum(t['queue']==queue for t in tasks) for queue in sorted({t['queue'] for t in tasks})}
+        buckets=[queue_bucket(task) for task in tasks]
+        counts={queue:buckets.count(queue) for queue in sorted(set(buckets))}
         return emit({'project':fields(project,('id','name','version')),'counts':counts,
-                     'tasks':[{**fields(t,task_keys),'page_path':bounded(t['page_path'],240),'truncated_fields':['page_path'] if len(t['page_path'])>240 else []} for t in sorted(tasks,key=lambda t:(t['queue']=='in_progress',t['updated_at']),reverse=True)[args.offset:args.offset+args.limit]],'sessions':[fields(r,session_keys) for r in sessions[:args.limit]],'total_tasks':len(tasks),'total_sessions':len(sessions),'limit':args.limit,'offset':args.offset,'has_more':args.offset+args.limit<len(tasks) or args.limit<len(sessions)})
+                     'tasks':[{**fields(t,task_keys),**({'tags':t['tags']} if t['tags'] else {}),'page_path':bounded(t['page_path'],240),'truncated_fields':['page_path'] if len(t['page_path'])>240 else []} for t in sorted(tasks,key=lambda t:(t['queue']=='in_progress',t['updated_at']),reverse=True)[args.offset:args.offset+args.limit]],'sessions':[fields(r,session_keys) for r in sessions[:args.limit]],'total_tasks':len(tasks),'total_sessions':len(sessions),'limit':args.limit,'offset':args.offset,'has_more':args.offset+args.limit<len(tasks) or args.limit<len(sessions)})
     if args.command=='task':
         if args.action=='relations':return emit(relation_view(store.relationships(args.id,args.limit,args.offset)))
         if args.action in {'link','unlink'}:return emit(write_result(store.link(args.id,args.target,args.relation_type,args.version,args.action=='unlink'),args.full))
@@ -263,7 +313,7 @@ def run(args):
         if args.action=='add': return emit(write_result(store.write({'title':args.title,'category':args.category,**(payload(args.input) if args.input else {}),**({'parent_id':args.parent} if args.parent else {}),**({'queue':args.queue} if args.queue else {}),**({'is_api_request':True} if args.api_request else {}),**({'page_path':args.page} if args.page is not None else {})}),args.full))
         if args.action=='update': return emit(write_result(store.write(payload(args.input),args.id),args.full))
         task=store.detail(args.id)['task']
-        if task['status'] in {'done','archived'}: raise BoardError('완료·보관된 작업은 명시적으로 상태를 수정한 뒤 시작하세요.')
+        if task['status']=='done' or is_archived(task): raise BoardError('완료·보관된 작업은 명시적으로 상태를 수정한 뒤 시작하세요.')
         if any(store.detail(key)['task']['status']!='done' for key in task['blocked_by']): raise BoardError('미완료 선행 작업이 있습니다.')
         return emit(write_result(store.write({'version':args.version,**({'category':task['queue'],'status':'in_progress','is_api_request':task['is_api_request']} if task['queue'] in {'qa','issue'} else {'queue':'in_progress'}),'note':'작업 시작'},args.id),args.full))
     if args.command=='checkpoint':
@@ -286,7 +336,7 @@ def run(args):
         result['sessions']=[{**fields(r,('id','task_id','version','status')), 'goal':bounded(r['goal'],240),'next_action':bounded(r['next_action'],480),'decisions':bounded(r['decisions'],480),'truncated_fields':[k for k,n in (('goal',240),('next_action',480),('decisions',480)) if len(r[k])>n]} for r in sessions[:3]]
         result['total_sessions']=len(sessions)
         heads={t['id']:t for t in records.heads()}
-        result['dependencies']=[fields(heads[key],('id','title','queue','version')) for key in result['task']['blocked_by']]
+        result['dependencies']=[fields(heads[key],('id','title','queue','is_archived','version')) for key in result['task']['blocked_by']]
         return emit(result)
     if args.command=='sessions':
         sessions=store.sessions(args.all)

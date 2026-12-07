@@ -9,17 +9,17 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from .worklists import QUEUES, queue_of, normalize
+from .worklists import QUEUES, is_archived, legacy_archive_fallback, queue_of, normalize
 
 ROOT = Path(__file__).resolve().parent
 CATEGORIES = {"issue", "decision", "api", "qa", "task"}
 STATUSES = {"todo", "in_progress", "waiting_decision", "waiting_api", "needs_recheck", "blocked", "done", "archived"}
 PRIORITIES = {"P1", "P2", "P3"}
 QA_RESULTS = {"not_run", "passed", "failed", "blocked", "partial", "not_applicable"}
-TEXT_FIELDS = {"title", "summary", "detail", "next_action", "acceptance", "owner", "verification", "last_checked", "resolution", "parent_id", "page_path"}
-LIST_FIELDS = {"areas", "blocked_by", "sources", "relations"}
+TEXT_FIELDS = {"title", "summary", "detail", "next_action", "acceptance", "owner", "verification", "last_checked", "resolution", "parent_id", "page_path", "external_issue_url"}
+LIST_FIELDS = {"areas", "blocked_by", "sources", "relations", "tags"}
 QA_FIELDS = {"preconditions", "steps", "expected", "actual", "evidence"}
-TASK_FIELDS = TEXT_FIELDS | LIST_FIELDS | {"category", "status", "queue", "is_api_request", "priority", "qa_result", "qa"}
+TASK_FIELDS = TEXT_FIELDS | LIST_FIELDS | {"category", "status", "queue", "is_api_request", "is_archived", "priority", "qa_result", "qa"}
 
 
 def timestamp():
@@ -32,11 +32,25 @@ class BoardError(Exception):
         self.status = status
 
 
+def normalize_tags(values):
+    if not isinstance(values, list) or len(values) > 20:
+        raise BoardError('태그는 최대 20개까지 입력할 수 있습니다.')
+    unique = {}
+    for value in values:
+        if not isinstance(value, str) or ',' in value or not value.isprintable() or not 1 <= len(value.strip()) <= 48:
+            raise BoardError('각 태그는 쉼표 없이 1~48자의 한 줄 텍스트여야 합니다.')
+        label = value.strip()
+        unique.setdefault(label.casefold(), label)
+    return list(unique.values())
+
+
 def validate(task):
     if not isinstance(task.get('queue'),str) or task['queue'] not in QUEUES:
         raise BoardError('업무 목록을 확인해주세요.')
     if type(task.get('is_api_request')) is not bool:
         raise BoardError('API 요청 표식은 true 또는 false여야 합니다.')
+    if type(task.get('is_archived')) is not bool:
+        raise BoardError('보관 표식은 true 또는 false여야 합니다.')
     from .relations import validate_shape
     validate_shape(task)
     if not isinstance(task.get("category"),str) or not isinstance(task.get("status"),str) or task["category"] not in CATEGORIES or task["status"] not in STATUSES:
@@ -46,6 +60,19 @@ def validate(task):
     for key in TEXT_FIELDS:
         if not isinstance(task.get(key), str) or len(task[key]) > 30000:
             raise BoardError(f"{key}: 텍스트 길이 또는 형식을 확인해주세요.")
+    issue_url = task['external_issue_url']
+    if issue_url:
+        message = '외부 이슈 URL은 인증 정보 없는 HTTPS 주소로 2000자 이내에 입력해주세요.'
+        try:
+            issue = urlsplit(issue_url)
+            issue.port
+        except ValueError:
+            raise BoardError(message) from None
+        keys = parse_qs(issue.query).keys() | parse_qs(issue.fragment).keys()
+        sensitive = any(re.search(r'token|password|secret|signature|credential|api[-_]?key|^auth(?:orization)?$', key, re.I) for key in keys)
+        if (len(issue_url) > 2000 or any(char.isspace() or ord(char) < 32 for char in issue_url)
+                or '\\' in issue_url or issue.scheme != 'https' or not issue.hostname or '@' in issue.netloc or sensitive):
+            raise BoardError(message)
     page = task['page_path']
     if page:
         try:
@@ -61,6 +88,7 @@ def validate(task):
     for key in ("areas", "blocked_by"):
         if not isinstance(task.get(key), list) or len(task[key]) > 50 or any(not isinstance(item, str) or len(item) > 200 for item in task[key]):
             raise BoardError(f"{key}: 목록 형식을 확인해주세요.")
+    task['tags'] = normalize_tags(task['tags'])
     if not isinstance(task.get("sources"), list) or len(task["sources"]) > 30:
         raise BoardError("근거 목록 형식을 확인해주세요.")
     for source in task["sources"]:
@@ -80,7 +108,19 @@ def validate(task):
 
 
 def defaults():
-    return {**{key: "" for key in TEXT_FIELDS}, "category": "issue", "status": "todo", "queue":"issue", "is_api_request":False, "priority": "P2", "qa_result": "not_run", "areas": [], "blocked_by": [], "sources": [], "relations": [], "qa": {key: "" for key in QA_FIELDS}}
+    return {**{key: "" for key in TEXT_FIELDS}, "category": "issue", "status": "todo", "queue":"issue", "is_api_request":False, "is_archived":False, "priority": "P2", "qa_result": "not_run", "areas": [], "blocked_by": [], "sources": [], "relations": [], "tags": [], "qa": {key: "" for key in QA_FIELDS}}
+
+
+def legacy_archive_state(db, task):
+    rows = db.execute("""SELECT before_data FROM history WHERE task_id=?
+        AND json_extract(after_data,'$.status')='archived' AND before_data IS NOT NULL
+        AND json_extract(before_data,'$.status')!='archived' ORDER BY id DESC""", (task['id'],))
+    for row in rows:
+        prior = json.loads(row['before_data'])
+        status, category = prior.get('status'), prior.get('category')
+        if isinstance(status, str) and isinstance(category, str) and status in STATUSES and category in CATEGORIES:
+            return {'status': status, 'category': category}
+    return legacy_archive_fallback(task)
 
 
 class Store:
@@ -159,6 +199,7 @@ class Store:
         task = {**defaults(), **data, **{key: row[key] for key in ("id", "version", "created_at", "updated_at")}}
         task["queue"] = queue_of(task)
         task["is_api_request"] = data.get("is_api_request",data.get("category")=="api")
+        task["is_archived"] = is_archived(task)
         return task
 
     def all(self):
@@ -193,7 +234,9 @@ class Store:
                 previous = self.decode(row)
                 if type(payload.get("version")) is not int or payload["version"] != row["version"]:
                     raise BoardError("다른 창이나 작업에서 이미 변경됐습니다. 입력을 보관한 뒤 최신 내용을 다시 열어주세요.", 409)
-                task = {**previous, **{key: value for key, value in payload.items() if key in TASK_FIELDS}}
+                recovered = (legacy_archive_state(db, previous) if previous['status'] == 'archived'
+                             and payload.get('is_archived') is False else {})
+                task = {**previous, **recovered, **{key: value for key, value in payload.items() if key in TASK_FIELDS}}
                 version = row["version"] + 1
             else:
                 task = {**defaults(), **{key: value for key, value in payload.items() if key in TASK_FIELDS}}

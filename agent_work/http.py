@@ -63,6 +63,25 @@ class Handler(BaseHTTPRequestHandler):
                 project={**project,'workspace':selected_workspace[0]}
             map_route = re.fullmatch(r'/api/tasks/([A-Z0-9-]+)/map', path)
             execution_route = re.fullmatch(r'/api/executions/([^/]+)', path)
+            qa_evidence = re.fullmatch(r'/api/qa/evidence/([a-f0-9]{64})', path)
+            if not write and (path in {'/api/qa/cases', '/api/qa/runs', '/api/qa/report'} or qa_evidence):
+                store = Store(project.get('db_path', self.server.store.path), readonly=True)
+                if qa_evidence:
+                    from .qa_evidence import get_image
+                    data, mime = get_image(store, qa_evidence[1])
+                    return self.respond(data, mime=mime)
+                from .qa_reports import list_cases, list_runs, report
+                def argument(key, default=None):
+                    return query.get(key, [default])[0]
+                paging = {'limit': int(argument('limit', '25')), 'offset': int(argument('offset', '0'))}
+                if path == '/api/qa/cases':
+                    return self.respond(list_cases(store, case=argument('case'), ticket=argument('ticket'),
+                                                   query=argument('q', ''), **paging))
+                if path == '/api/qa/runs':
+                    return self.respond(list_runs(store, **paging))
+                return self.respond(report(store, argument('run'), view=argument('view', 'summary'),
+                                           case=argument('case'), area=argument('area'), status=argument('status'),
+                                           kind=argument('kind'), mode=argument('mode'), **paging))
             if not write and (path in {'/api/executions', '/api/usage'} or execution_route or map_route):
                 store = Store(project.get('db_path', self.server.store.path), readonly=True)
                 if map_route:
@@ -92,6 +111,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(project_change(project,lifecycle_route[2],payload))
                 if project['status']=='archived':raise BoardError('보관 프로젝트는 읽기 전용입니다. 프로젝트를 복원해주세요.',409)
                 if project['status']=='deleted':raise BoardError('삭제한 프로젝트입니다.',410)
+                if path == '/api/qa/cases' and self.command == 'POST':
+                    from .qa_reports import save_manual_case
+                    result = save_manual_case(store, payload)
+                    return self.respond(result, 200 if 'version' in payload else 201)
                 relation_route=re.fullmatch(r'/api/tasks/([A-Z0-9-]+)/relations',path)
                 if relation_route and self.command=='POST':
                     if not isinstance(payload,dict) or set(payload)-{'target','type','version','remove'} or not {'target','type','version'}<=set(payload) or type(payload.get('remove',False)) is not bool:
@@ -141,7 +164,8 @@ class Handler(BaseHTTPRequestHandler):
                             summary['can_archive']=True
                         except BoardError as error:summary.update(can_archive=False,blocked_reason=str(error))
                         summary.update(hook_events=len(Tracker(other,item['workspace']).overview()['observations']),workspace_exists=Path(item['workspace']).is_dir())
-                        summary.update(open_tasks=sum(t['status'] not in {'done','archived'} for t in tasks),done_tasks=sum(t['status']=='done' for t in tasks),active_sessions=len(other.sessions()))
+                        active = [task for task in tasks if not task['is_archived']]
+                        summary.update(open_tasks=sum(t['status']!='done' for t in active),done_tasks=sum(t['status']=='done' for t in active),active_sessions=len(other.sessions()))
                     except (BoardError,OSError,sqlite3.Error):
                         summary['error']='저장소를 읽을 수 없습니다.'
                     summaries.append(summary)
@@ -196,7 +220,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(render_index(store,project),mime='text/html; charset=utf-8')
             assets={'/notes':'notes.html','/':'index.html','/index.html':'index.html','/qa':'qa.html','/qa/':'qa.html','/qa.html':'qa.html','/sessions':'sessions.html','/projects':'projects.html','/usage':'usage.html'}
             name=assets.get(path,path.lstrip('/'))
-            if name not in {'favicon.svg','theme.js','notes.html','notes.js','index.html','qa.html','sessions.html','dashboard.js','dashboard.css','qa.js','qa.css','common.js','sessions.js','projects.html','projects.js','usage.html','usage.js','usage.css'}:
+            if name not in {'favicon.svg','theme.js','notes.html','notes.js','index.html','qa.html','sessions.html','dashboard.js','dashboard.css','qa.js','qa-reports.js','qa.css','common.js','sessions.js','projects.html','projects.js','usage.html','usage.js','usage.css'}:
                 raise BoardError('경로를 찾을 수 없습니다.',404)
             mime={'.html':'text/html','.css':'text/css','.js':'application/javascript','.svg':'image/svg+xml'}[Path(name).suffix]
             return self.respond((ASSETS/name).read_bytes(),mime=mime+'; charset=utf-8')

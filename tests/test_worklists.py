@@ -21,9 +21,92 @@ class WorklistTests(unittest.TestCase):
     def tearDown(self):
         self.env.stop();self.temp.cleanup()
 
-    def cli(self,*args):
+    def cli(self,*args, valid=True):
         result=subprocess.run(['python3','-m','agent_work','--workspace',str(self.workspace),*args],capture_output=True,text=True)
-        self.assertEqual(result.returncode,0,result.stderr);return json.loads(result.stdout)
+        self.assertEqual(result.returncode,0 if valid else 1,result.stderr)
+        return json.loads(result.stdout if valid else result.stderr)
+
+    def test_archive_keeps_original_work_state_and_is_an_independent_filter(self):
+        fixtures = [
+            {'category':'issue','status':'needs_recheck'},
+            {'category':'api','status':'waiting_api'},
+            {'category':'decision','status':'waiting_decision'},
+            {'category':'task','status':'done','resolution':'실제 확인'},
+        ]
+        indicators = ('queue', 'status', 'category', 'is_api_request')
+        tasks = [self.store.write({'title':'보관 회귀 티켓 '+str(index),**fields})['task'] for index, fields in enumerate(fixtures)]
+        for task, toggle in zip(tasks, [{'is_archived':True}, {'queue':'archived'}, {'status':'archived'}, {'is_archived':True}]):
+            archived = self.store.write({'version':1,'note':'보관',**toggle},task['id'])['task']
+            self.assertTrue(archived['is_archived'])
+            self.assertEqual({key:archived[key] for key in indicators},{key:task[key] for key in indicators})
+            with self.assertRaises(BoardError) as conflict:
+                self.store.write({'version':1,'is_archived':False},task['id'])
+            self.assertEqual(conflict.exception.status,409)
+
+        self.assertEqual(self.cli('status')['counts'],{})
+        self.assertEqual(self.cli('status','--all')['counts'],{'archived':4})
+        for axis in ('--queue','--status'):
+            archived = self.cli('status',axis,'archived','--limit','4')
+            self.assertEqual(archived['total_tasks'],4)
+            self.assertEqual({item['queue'] for item in archived['tasks']},{'issue','waiting','done'})
+            self.assertTrue(all(item['is_archived'] for item in archived['tasks']))
+            self.assertEqual(len(self.cli('search','보관 회귀',axis,'archived')['matches']),4)
+        self.assertEqual(self.cli('status','--all','--queue','waiting,issue')['total_tasks'],0)
+        self.assertEqual(self.cli('search','보관 회귀')['matches'],[])
+        self.assertEqual(self.cli('search','보관 회귀','--all','--status','waiting_api')['matches'],[])
+        self.assertEqual(len(self.cli('search','보관 회귀','--all')['matches']),4)
+
+        for original in tasks:
+            reopened = self.store.write({'version':2,'is_archived':False,'note':'보관 해제'},original['id'])['task']
+            self.assertFalse(reopened['is_archived'])
+            self.assertEqual({key:reopened[key] for key in indicators},{key:original[key] for key in indicators})
+        self.assertEqual(self.cli('status')['counts'],{'issue':1,'waiting':2})
+
+    def test_legacy_archive_is_readable_and_recovers_latest_prior_state_or_safe_fallback(self):
+        saved = self.store.write({'title':'보관 이력 찾기','category':'api','status':'waiting_api'})['task']
+        no_history = [self.store.write({'title':'이력 없는 레거시 '+kind,'category':kind})['task'] for kind in ('qa','decision')]
+        with self.store.connect() as db:
+            for task in [saved,*no_history]:
+                data = json.loads(db.execute('SELECT data FROM tasks WHERE id=?',(task['id'],)).fetchone()[0])
+                data.pop('is_archived')
+                archived = {**data,'status':'archived','queue':'archived'}
+                db.execute('UPDATE tasks SET data=?,version=2 WHERE id=?',(json.dumps(archived),task['id']))
+                if task == saved:
+                    for prior in ({**data,'status':'in_progress','category':'task','queue':'in_progress'},data):
+                        db.execute("INSERT INTO history(task_id,action,note,before_data,after_data,created_at) VALUES (?,'updated','legacy archive',?,?,?)",
+                                   (task['id'],json.dumps(prior),json.dumps(archived),task['updated_at']))
+        before = self.store.path.read_bytes()
+        reader = Store(self.store.path,readonly=True)
+        self.assertTrue(reader.detail(saved['id'])['task']['is_archived'])
+        self.assertEqual(len(Records(reader).search('레거시',statuses={'archived'})['matches']),2)
+        self.assertEqual(before,self.store.path.read_bytes())
+        modified = self.store.write({'version':2,'summary':'보관 중 추가된 내용'},saved['id'])['task']
+        self.assertTrue(modified['is_archived'])
+        restored = self.store.write({'version':3,'is_archived':False},saved['id'])['task']
+        self.assertEqual((restored['category'],restored['status'],restored['queue']),('api','waiting_api','waiting'))
+        self.assertEqual(restored['summary'],'보관 중 추가된 내용')
+        for original, expected in zip(no_history,[('qa','todo','qa'),('issue','needs_recheck','issue')]):
+            restored = self.store.write({'version':2,'is_archived':False},original['id'])['task']
+            self.assertFalse(restored['is_archived'])
+            self.assertEqual((restored['category'],restored['status'],restored['queue']),expected)
+
+    def test_archive_preserves_dependencies_and_requires_parent_to_reopen(self):
+        parent = self.store.write({'title':'상위 작업','queue':'todo'})['task']
+        child = self.store.write({'title':'하위 작업','queue':'issue','parent_id':parent['id']})['task']
+        self.store.write({'version':1,'is_archived':True},child['id'])
+        self.store.write({'version':1,'queue':'done','resolution':'완료 검증'},parent['id'])
+        with self.assertRaises(BoardError):
+            self.store.write({'version':2,'is_archived':False},child['id'])
+        relationship = self.store.relationships(parent['id'])['items'][0]
+        self.assertTrue(relationship['is_archived'])
+        self.assertEqual(relationship['queue'],'issue')
+        self.store.write({'version':2,'queue':'todo'},parent['id'])
+        self.assertFalse(self.store.write({'version':2,'is_archived':False},child['id'])['task']['is_archived'])
+
+        dependent = self.store.write({'title':'후속 작업','queue':'todo','blocked_by':[child['id']]})['task']
+        self.store.write({'version':3,'is_archived':True},child['id'])
+        self.assertIn('보관',self.cli('task','start',child['id'],'--version','4',valid=False)['error'])
+        self.assertIn('미완료 선행',self.cli('task','start',dependent['id'],'--version','1',valid=False)['error'])
 
     def test_every_legacy_combination_maps_to_one_queue_with_qa_and_issues_exclusive(self):
         for category in CATEGORIES:

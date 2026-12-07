@@ -139,6 +139,20 @@ class ProjectLifecycleTests(unittest.TestCase):
             c=http.client.HTTPConnection('127.0.0.1',server.server_port);c.request('GET','/api/projects');r=c.getresponse();data=json.loads(r.read());c.close()
             self.assertEqual(r.status,200);self.assertEqual(len(data['projects']),2);self.assertTrue(next(p for p in data['projects'] if p['id']==bad['id'])['error'])
         finally:server.shutdown();server.server_close();thread.join()
+    def test_project_counts_exclude_archived_tickets_from_open_and_done(self):
+        self.store.write({'title':'Archived issue','queue':'issue','is_archived':True})
+        self.store.write({'title':'Archived done','queue':'done','resolution':'Verified','is_archived':True})
+        self.store.write({'title':'Visible done','queue':'done','resolution':'Verified'})
+        server=BoardServer(('127.0.0.1',0),self.store,self.project);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            with closing(http.client.HTTPConnection('127.0.0.1',server.server_port)) as connection:
+                connection.request('GET','/api/projects')
+                response=connection.getresponse()
+                self.assertEqual(response.status,200)
+                project=next(row for row in json.loads(response.read())['projects'] if row['id']==self.project['id'])
+            self.assertEqual(project['open_tasks'],1)
+            self.assertEqual(project['done_tasks'],1)
+        finally:server.shutdown();server.server_close();thread.join()
     def test_cli_workflow(self):
         def run(*args):return subprocess.run([sys.executable,'-m','agent_work','--workspace',str(self.workspace),*args],capture_output=True,text=True)
         self.assertEqual(json.loads(run('project','show').stdout)['version'],1)

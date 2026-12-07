@@ -1,12 +1,17 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import hashlib
 import http.client
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+from urllib.parse import urlencode
 from agent_work.store import Store,BoardError
-from agent_work.documents import source_document,render_document,source_format
+from agent_work.documents import allowed_sources,change_source_permission,source_document,render_document,source_format
 from agent_work.http import BoardServer
 
 class DocumentTests(unittest.TestCase):
@@ -143,3 +148,147 @@ class ExtendedSourceTests(unittest.TestCase):
         self.assertIn('/documents/DOC-ABC',result)
         self.assertIn('src="image.png"',result)
         self.assertIn('href="#api"',result)
+
+
+class ExternalSourceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.workspace = self.root / 'workspace'
+        self.workspace.mkdir()
+        self.external = self.root / 'sources'
+        self.external.mkdir()
+        self.store = Store(self.root / 'test.sqlite3')
+        self.project = {'id': 'external', 'workspace': str(self.workspace), 'source_roots': []}
+
+    def read(self, key, store=None):
+        return source_document(store or self.store, self.project, str(key))
+
+    def test_file_permission_is_explicit_absolute_and_scoped_to_project(self):
+        filename = self.external / 'contract.yaml'
+        filename.write_text('openapi: 3.1.0')
+        sibling = self.external / 'sibling.md'
+        sibling.write_text('sibling text')
+        self.project['source_roots'] = [str(self.external)]
+        with self.assertRaisesRegex(BoardError, 'tack document allow'):
+            self.read(filename)
+        self.assertEqual(allowed_sources(self.store), {'allowed': []})
+        grant = change_source_permission(self.store, filename)
+        self.assertEqual(grant, {'path': str(filename), 'type': 'file'})
+        self.assertEqual(self.read(filename)['text'], 'openapi: 3.1.0')
+        alias = self.root / 'alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.assertEqual(self.read(alias / 'sources' / 'contract.yaml')['text'], 'openapi: 3.1.0')
+        for denied in (sibling, '../sources/contract.yaml'):
+            with self.assertRaises(BoardError):
+                self.read(denied)
+        with self.assertRaises(BoardError):
+            self.read(filename, Store(self.root / 'different.sqlite3'))
+        archived = self.store.archive_document(filename)
+        filename.unlink()
+        self.assertEqual(change_source_permission(self.store, filename, revoke=True), grant)
+        self.assertEqual(self.read(filename)['id'], archived['id'])
+        self.assertEqual(allowed_sources(self.store), {'allowed': []})
+
+    def test_directory_guards_symlinks_replacement_suffix_size_and_file_kind(self):
+        inside = self.external / 'work.md'
+        inside.write_text('inside')
+        large = self.external / 'large.md'
+        large.write_bytes(b'x' * (1024 * 1024 + 1))
+        unsupported = self.external / 'binary.exe'
+        unsupported.write_bytes(b'not a document')
+        sibling = self.root / 'private.md'
+        sibling.write_text('independently granted')
+        escape = self.external / 'escape.md'
+        escape.symlink_to(sibling)
+        for target in (self.external, unsupported, large, escape):
+            with self.assertRaises(BoardError):
+                change_source_permission(self.store, target)
+        for root in (Path('/'), Path.home()):
+            with self.assertRaises(BoardError):
+                change_source_permission(self.store, root, directory=True)
+        change_source_permission(self.store, self.external, directory=True)
+        change_source_permission(self.store, sibling)
+        self.assertEqual(self.read(inside)['text'], 'inside')
+        for target in (large, unsupported, escape):
+            with self.assertRaises(BoardError):
+                self.read(target)
+        moved = self.external.rename(self.root / 'moved')
+        change_source_permission(self.store, moved, directory=True)
+        self.external.symlink_to(moved, target_is_directory=True)
+        with self.assertRaises(BoardError):
+            self.read(inside)
+        with self.assertRaises(BoardError):
+            change_source_permission(self.store, self.external, directory=True)
+        change_source_permission(self.store, self.external, revoke=True)
+        sibling.unlink()
+        sibling.mkdir()
+        nested = sibling / 'nested.md'
+        nested.write_text('must stay private')
+        for target in (nested, sibling):
+            with self.assertRaises(BoardError):
+                self.read(target)
+
+    def test_external_markdown_links_work_only_for_permitted_targets(self):
+        source = self.external / 'source.md'
+        related = self.external / 'related.md'
+        unrelated = self.root / 'unrelated.md'
+        source.write_text('[Related](related.md)\n[Unrelated](../unrelated.md)')
+        related.write_text('related')
+        unrelated.write_text('unrelated')
+        change_source_permission(self.store, self.external, directory=True)
+        rendered = render_document(self.store, self.project, self.read(source)).decode()
+        self.assertIn(f'/source?path={related}', rendered)
+        self.assertNotIn(f'/source?path={unrelated}', rendered)
+
+    def test_concurrent_permissions_and_local_cli(self):
+        paths = [self.external / f'item-{index}.md' for index in range(4)]
+        for path in paths:
+            path.write_text('test')
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            list(workers.map(lambda path: change_source_permission(self.store, path), paths))
+        self.assertEqual(len(allowed_sources(self.store)['allowed']), 4)
+
+        def tack(*args):
+            result = subprocess.run([sys.executable, '-m', 'agent_work', '--workspace', str(self.workspace), *args],
+                                    check=True, capture_output=True, text=True)
+            return json.loads(result.stdout)
+
+        tack('init', '--local')
+        self.assertEqual(tack('document', 'allowed'), {'allowed': []})
+        child = self.external / 'child'
+        child.mkdir()
+        self.assertEqual(tack('document', 'allow', str(child / '..'), '--directory')['path'], str(self.external))
+        self.assertEqual(tack('document', 'show', str(paths[0]))['text'], 'test')
+        self.assertEqual(tack('document', 'revoke', str(self.external))['type'], 'directory')
+        self.assertEqual(tack('document', 'allowed'), {'allowed': []})
+
+    def test_http_preview_requires_cli_permission_and_keeps_html_sandbox(self):
+        source = self.external / 'design review.html'
+        html = '<style>h1{color:blue}</style><h1>Existing artifact</h1><script>blocked()</script>'
+        source.write_text(html)
+        server = BoardServer(('127.0.0.1',0), self.store, self.project)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+
+        def request(method, path, data=None):
+            with closing(http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=5)) as connection:
+                connection.request(method, path, json.dumps(data) if data else None, {'Content-Type': 'application/json'})
+                response = connection.getresponse()
+                return response.status, response.read(), response.headers
+
+        query = urlencode({'path': str(source)})
+        self.assertEqual(request('GET', '/api/source?' + query)[0], 404)
+        self.assertEqual(request('POST', '/api/documents/allow', {'path': str(source)})[0], 404)
+        self.assertEqual(allowed_sources(self.store), {'allowed': []})
+        change_source_permission(self.store, source)
+        self.assertEqual(json.loads(request('GET', '/api/source?' + query)[1])['text'], html)
+        status, body, headers = request('GET', '/source?' + query + '&preview=1')
+        self.assertEqual((status, body), (200, html.encode()))
+        self.assertIn("sandbox; default-src 'none'", headers['Content-Security-Policy'])
+        change_source_permission(self.store, source, revoke=True)
+        self.assertEqual(request('GET', '/source?' + query + '&preview=1')[0], 404)

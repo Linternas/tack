@@ -4,13 +4,13 @@ import hashlib
 import json
 import sqlite3
 from .store import BoardError, TEXT_FIELDS, timestamp
-from .worklists import queue_of
+from .worklists import is_archived, queue_bucket, queue_of
 
 CHUNK_SIZE = 2000
 CHUNK_OVERLAP = 200
 KINDS = {'task', 'checkpoint', 'history', 'document', 'decision', 'verification', 'note'}
 DERIVED_KINDS = ('task', 'checkpoint', 'history', 'document')
-HEAD_KEYS = ('id', 'title', 'page_path', 'category', 'status', 'queue', 'is_api_request', 'priority', 'owner', 'version', 'updated_at', 'summary', 'next_action', 'acceptance', 'parent_id', 'blocked_by', 'truncated_fields')
+HEAD_KEYS = ('id', 'title', 'page_path', 'external_issue_url', 'category', 'status', 'queue', 'is_api_request', 'is_archived', 'priority', 'owner', 'version', 'updated_at', 'summary', 'next_action', 'acceptance', 'parent_id', 'blocked_by', 'tags', 'truncated_fields')
 
 
 def bounded(value, limit):
@@ -209,8 +209,11 @@ class Records:
             heads = [json.loads(r['data']) for r in db.execute('SELECT data FROM task_heads')]
             for head in heads:
                 head.setdefault('page_path','')
+                head.setdefault('external_issue_url','')
+                head.setdefault('tags', [])
                 head['queue'] = queue_of(head)
                 head.setdefault('is_api_request',head.get('category')=='api')
+                head['is_archived'] = is_archived(head)
             return heads
 
     def overview(self, task_id):
@@ -283,10 +286,12 @@ class Records:
     def query(cls, db, query, limit, statuses, categories, kind, include_archived, indexed, queues=None):
         terms=query.split()
         where=['r.current=1'];params=[]
+        archive_test = "(COALESCE(json_type(h.data,'$.is_archived'),'')='true' OR COALESCE(json_extract(h.data,'$.status'),'')='archived')"
         if statuses:
-            where.append("json_extract(h.data,'$.status') IN ("+','.join('?' for _ in statuses)+')');params+=sorted(statuses)
+            where.append(f"(CASE WHEN {archive_test} THEN 'archived' ELSE json_extract(h.data,'$.status') END) IN ("
+                         + ','.join('?' for _ in statuses) + ')');params+=sorted(statuses)
         elif not include_archived:
-            where.append("COALESCE(json_extract(h.data,'$.status'),'')!='archived'")
+            where.append('NOT '+archive_test)
         if categories:
             where.append("json_extract(h.data,'$.category') IN ("+','.join('?' for _ in categories)+')');params+=sorted(categories)
         if kind:where.append('r.kind=?');params.append(kind)
@@ -305,12 +310,12 @@ class Records:
             identity=row['task_id'] or row['source_id']
             if identity in seen:continue
             head=json.loads(row['head']) if row['head'] else {}
-            if queues and (not head or queue_of(head) not in queues):continue
+            if queues and (not head or queue_bucket(head) not in queues):continue
             seen.add(identity)
             if len(matches)==limit:break
             body=row['body'];positions=[body.casefold().find(t.casefold()) for t in terms];positions=[p for p in positions if p>=0]
             start=max(0,min(positions,default=0)-40)
             match=cls.metadata(row)
-            match.update(queue=queue_of(head) if head else None,title=head.get('title',row['title']),status=head.get('status',''),version=head.get('version'),snippet=bounded(body[start:],160))
+            match.update(queue=queue_of(head) if head else None,is_archived=is_archived(head),title=head.get('title',row['title']),status=head.get('status',''),version=head.get('version'),snippet=bounded(body[start:],160))
             matches.append(match)
         return {'query':query,'matches':matches,'has_more':len(seen)>limit,'indexed':indexed,'engine':'fts5-trigram' if fts else 'substring'}

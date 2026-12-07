@@ -355,10 +355,12 @@ class HttpTests(unittest.TestCase):
         status, body, _ = self.request("PATCH", path, {"version": task["version"], "status": "needs_recheck", "qa_result": "failed", "qa": qa, "note": "수동 QA · 문제 있음\n3단계 재조회에서 값이 사라짐"})
         self.assertEqual(status, 200)
         task = json.loads(body)["task"]
-        for target in ("archived", "needs_recheck"):
-            status, body, _ = self.request("PATCH", path, {"version": task["version"], "status": target, "note": "QA 시나리오 삭제 또는 복원"})
+        for archive in (True, False):
+            status, body, _ = self.request("PATCH", path, {"version": task["version"], "is_archived": archive, "note": "QA 시나리오 보관 또는 복원"})
             self.assertEqual(status, 200)
             task = json.loads(body)["task"]
+            self.assertEqual(task["is_archived"], archive)
+            self.assertEqual((task['status'], task['category'], task['queue']), ('needs_recheck', 'qa', 'qa'))
             self.assertEqual(task["qa"]["actual"], "3단계 재조회에서 값이 사라짐")
             self.assertEqual(task["qa"]["steps"], qa["steps"])
         reopened = Store(self.store.path, self.folder / "seed.json").detail(task["id"])
