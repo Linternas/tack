@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from pathlib import Path
 from .projects import by_id, git_value, projects, resolve
-from .store import BoardError, Store, CATEGORIES, STATUSES, TEXT_FIELDS
+from .store import BoardError, Store, CATEGORIES, STATUSES, TEXT_FIELDS, normalize_tags
 from .worklists import QUEUES, is_archived, queue_bucket, status_bucket
 
 
@@ -82,6 +82,12 @@ def parser():
         if action!='show':item.add_argument('--version',type=int,required=True)
         if action=='delete':
             item.add_argument('--confirm',required=True,help='삭제할 프로젝트 이름');item.add_argument('--include-backups',action='store_true')
+    filters = sub.add_parser('filter', help='프로젝트별 빠른 필터').add_subparsers(dest='filter_action', required=True)
+    filters.add_parser('list', help='현재 프로젝트의 빠른 필터 조회')
+    pin = filters.add_parser('pin', help='티켓 태그를 빠른 필터에 고정')
+    pin.add_argument('tag')
+    pin.add_argument('--label', help='표시 이름 (생략 시 기존 이름 유지)')
+    filters.add_parser('unpin', help='티켓의 태그는 유지하고 고정 해제').add_argument('tag')
     status=sub.add_parser('status'); status.add_argument('--all',action='store_true')
     status.add_argument('--full',action='store_true',help='기존 상세 목록 출력')
     status.add_argument('--api-only',action='store_true',help='API 요청 항목만 조회')
@@ -131,6 +137,7 @@ def parser():
         command.add_argument('--offset', type=offset, default=0)
     task=sub.add_parser('task').add_subparsers(dest='action',required=True)
     add=task.add_parser('add'); add.add_argument('title'); add.add_argument('--category',default='task',help=argparse.SUPPRESS); add.add_argument('--page',type=str.strip,help='UI 페이지 경로 또는 http(s) 주소'); add.add_argument('--api-request',action='store_true',help='API 요청 표식'); add.add_argument('--parent',help='상위 작업 ID'); add.add_argument('--queue',choices=sorted(QUEUES),help='업무 목록'); add.add_argument('--json',dest='input')
+    add.add_argument('--tag', action='append', help='티켓 태그 (여러 번 지정 가능)')
     show=task.add_parser('show'); show.add_argument('id');show.add_argument('--full',action='store_true');show.add_argument('--section')
     update=task.add_parser('update'); update.add_argument('id'); update.add_argument('--json',dest='input',required=True)
     start=task.add_parser('start'); start.add_argument('id'); start.add_argument('--version',required=True,type=int)
@@ -156,6 +163,10 @@ def parser():
     revoke_document.add_argument('path')
     document.add_parser('allowed',help='현재 프로젝트의 외부 미리보기 허용 경로 조회')
     sub.add_parser('backup')
+    app = sub.add_parser('app', help='macOS 대시보드 앱').add_subparsers(dest='app_action', required=True)
+    install = app.add_parser('install', help='현재 프로젝트를 기본값으로 Tack.app 설치')
+    install.add_argument('--port', type=int, default=8788)
+    install.add_argument('--no-dock', action='store_true', help='Dock에 추가하지 않음')
     dash=sub.add_parser('dashboard'); dash.add_argument('--port',type=int,default=8788)
     migrate=sub.add_parser('migrate'); migrate.add_argument('--board',type=Path,required=True)
     migrate.add_argument('--notes',type=Path,action='append',default=[]); migrate.add_argument('--active-note',type=Path,action='append',default=[])
@@ -205,17 +216,36 @@ def run(args):
         matches=[{**m,'project':r['project']} for r in results for m in search_view(r)['matches']]
         matches.sort(key=lambda m:(sum(t.casefold() in m['title'].casefold() for t in args.query.split()),m['created_at']),reverse=True)
         return emit({'query':args.query,'matches':matches[:args.limit],'has_more':len(matches)>args.limit or any(r['has_more'] for r in results),'errors':errors})
-    project=by_id(args.project) if args.project else resolve(args.workspace,create=args.command in {'init','migrate'} or (args.command=='task' and args.action=='add'),
-        local=getattr(args,'local',False),name=getattr(args,'name',None),link=getattr(args,'link',None),source_roots=getattr(args,'source_root',None))
+    try:
+        project=by_id(args.project) if args.project else resolve(args.workspace,create=args.command in {'init','migrate'} or (args.command=='task' and args.action=='add'),
+            local=getattr(args,'local',False),name=getattr(args,'name',None),link=getattr(args,'link',None),source_roots=getattr(args,'source_root',None))
+    except BoardError as error:
+        if args.command not in ("dashboard", "app") or args.project or error.status != 404:
+            raise
+        available = projects()
+        if not available:
+            raise
+        project = available[0]
+    if args.command == 'app':
+        from .mac_app import install
+        return emit(install(project, args.port, dock=not args.no_dock))
     if args.command=='migrate':
         from .migration import migrate
         return emit(migrate(project,args.board,args.notes,args.active_note))
     readonly=args.command in {'status','resume','sessions','doctor','usage','search'} or (args.command=='record' and args.record_action!='add') or (args.command=='document' and args.document_action in {'list','show','allowed'}) or (args.command=='task' and args.action in {'show','relations'})
+    if args.command == 'filter' and args.filter_action == 'list':
+        readonly = True
     if args.command == 'map' and args.map_action == 'show':readonly=True
     if args.command == 'qa' and args.qa_action not in {'import', 'classify'}:readonly=True
     from .project_lifecycle import read
     if not readonly and args.command!='dashboard' and read(project['db_path'])['status']=='archived':raise BoardError('보관 프로젝트는 읽기 전용입니다. project restore로 복원해주세요.',409)
     store=Store(project['db_path'],readonly=readonly)
+    if args.command == 'filter':
+        from .quick_filters import edit_filter, read_filters
+        if args.filter_action == 'list':
+            return emit(read_filters(store))
+        return emit(edit_filter(store, args.tag, unpin=args.filter_action == 'unpin',
+                                label=getattr(args, 'label', None)))
     if args.command in {'bind','doctor'}:
         from .tracking import Tracker
         tracker=Tracker(store,project['workspace'])
@@ -310,7 +340,21 @@ def run(args):
                 if not rows:raise BoardError('해당 본문 레코드가 없습니다.',404)
                 return emit(records.show(rows[0]['id'],args.full))
             return emit(store.detail(args.id) if args.full else task_view(records.overview(args.id)))
-        if args.action=='add': return emit(write_result(store.write({'title':args.title,'category':args.category,**(payload(args.input) if args.input else {}),**({'parent_id':args.parent} if args.parent else {}),**({'queue':args.queue} if args.queue else {}),**({'is_api_request':True} if args.api_request else {}),**({'page_path':args.page} if args.page is not None else {})}),args.full))
+        if args.action == 'add':
+            data = {'title': args.title, 'category': args.category}
+            if args.input:
+                data.update(payload(args.input))
+            if args.tag:
+                data['tags'] = normalize_tags(data.get('tags', [])) + args.tag
+            if args.parent:
+                data['parent_id'] = args.parent
+            if args.queue:
+                data['queue'] = args.queue
+            if args.api_request:
+                data['is_api_request'] = True
+            if args.page is not None:
+                data['page_path'] = args.page
+            return emit(write_result(store.write(data), args.full))
         if args.action=='update': return emit(write_result(store.write(payload(args.input),args.id),args.full))
         task=store.detail(args.id)['task']
         if task['status']=='done' or is_archived(task): raise BoardError('완료·보관된 작업은 명시적으로 상태를 수정한 뒤 시작하세요.')
@@ -345,8 +389,37 @@ def run(args):
     if args.command=='backup': return emit({'backup':str(store.backup())})
     if args.command=='dashboard':
         from .http import BoardServer
-        server=BoardServer(('127.0.0.1',args.port),store,project)
+        try:
+            server = BoardServer(('127.0.0.1', args.port), store, project)
+        except OSError as error:
+            import errno
+            from http.client import HTTPConnection
+            if error.errno != errno.EADDRINUSE:
+                raise
+            connection = HTTPConnection("127.0.0.1", args.port, timeout=3)
+            try:
+                connection.request("GET", "/api/context")
+                response = connection.getresponse()
+                info = json.loads(response.read(1024 * 1024))
+                if response.status != 200 or not isinstance(info, dict) or "projects" not in info:
+                    raise error
+                url = f"http://127.0.0.1:{args.port}/"
+                if any(row["id"] == project["id"] for row in info["projects"]):
+                    url += "?project=" + project["id"]
+                print("Tack: " + url, flush=True)
+                return
+            finally:
+                connection.close()
+        from .autonomy_bridge import attach
+        try:
+            attach(server)
+        except (ImportError, OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            print(f"Autonomy 연결 실패: {error}", file=sys.stderr)
         print(f'Tack: http://127.0.0.1:{server.server_port}/?project={project["id"]}',flush=True)
+        import signal
+        from threading import current_thread, main_thread
+        if current_thread() is main_thread():
+            signal.signal(signal.SIGTERM, signal.default_int_handler)
         try: server.serve_forever()
         except KeyboardInterrupt: pass
         finally: server.server_close()

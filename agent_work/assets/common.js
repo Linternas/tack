@@ -36,6 +36,8 @@
   const oldNav=document.querySelector('main.session-layout > nav');
   if(oldNav){for(const link of oldNav.querySelectorAll('a'))link.remove();if(!oldNav.children.length)oldNav.remove();}
   const iconPaths={
+    autonomy:'<path d="M12 2v4m-7 3h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2ZM8 13v2m8-2v2M1 13v3m22-3v3"/><circle cx="12" cy="7" r="2"/>',
+    hub:'<rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><path d="M14 17.5h7M17.5 14v7"/>',
     grid:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
     issue:'<circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/>',
     decision:'<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10m2-4h3a7 7 0 0 0 7-7"/>',
@@ -97,6 +99,30 @@
   fetch(window.workUrl('/api/context')).then(async (response) => {
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);
+    if (data.autonomy) {
+      const group = document.createElement('nav');
+      group.className = 'nav-group autonomy-nav';
+      group.setAttribute('aria-label', 'Autonomy');
+      const addLink = (href, label, icon) => {
+        const link = document.createElement('a');
+        link.className = 'nav-item';
+        link.href = href;
+        link.title = label;
+        link.setAttribute('aria-label', label);
+        const mark = document.createElement('span');
+        mark.className = 'nav-icon';
+        mark.innerHTML = window.tackIcon(icon);
+        const caption = document.createElement('span');
+        caption.className = 'nav-label';
+        caption.textContent = label;
+        link.append(mark, caption);
+        group.append(link);
+      };
+      const { url, hub } = data.autonomy;
+      if (url && url !== hub) addLink(url, 'Autonomy', 'autonomy');
+      if (hub) addLink(hub, 'Autonomy 전체', 'hub');
+      if (group.childElementCount) sidebar.insertBefore(group, sidebar.querySelector('#open-theme-settings'));
+    }
     document.title = `${data.project.name} · Tack`;
     const currentProject = document.getElementById('current-project');
     if (currentProject) currentProject.textContent = data.project.name;

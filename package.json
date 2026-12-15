@@ -9,6 +9,7 @@
     "bin/",
     "agent_work/**/*.py",
     "agent_work/assets/",
+    "agent_work/macos/",
     "templates/",
     "README.md",
     "README.ko.md"

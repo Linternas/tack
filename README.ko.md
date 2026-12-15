@@ -28,6 +28,16 @@ tack dashboard --port 8788
 
 대시보드는 로컬 주소에서 열립니다. CLI 기록·조회는 서버를 종료한 뒤에도 사용할 수 있습니다. [Tack 대시보드 열기](http://127.0.0.1:8788)
 
+Autonomy 저장소에서 `python3 -m autonomy install`을 한 번 실행하고 `tack dashboard`를 다시 시작하면 **Autonomy 전체**에서 프로젝트를 연결하고 전환할 수 있습니다. 기존 로컬 DB는 Autonomy 저장소에서 `python3 -m autonomy --workspace /기존/작업폴더 connect`로 연결합니다. 다른 프로젝트로 이동해도 폴더별 워커가 계속 실행됩니다. [통합 워크스페이스](http://127.0.0.1:8788/autonomy/)
+
+### macOS에서 Dock으로 실행하기
+
+Tack CLI와 Xcode Command Line Tools가 설치된 Mac에서 기본으로 열 프로젝트 폴더로 이동한 뒤 `tack app install`을 실행합니다. `~/Applications/Tack.app`을 빌드하고 Dock에 추가합니다. 포트는 `--port 8788`로 지정하며 `--no-dock`을 사용하면 Dock 추가를 생략합니다.
+
+Dock 아이콘을 누르면 기존 로컬 Tack 서버를 확인하고 필요할 때 서버를 시작해 별도 창을 엽니다. ⌘W로 창을 닫은 뒤 아이콘을 다시 누르면 창이 열립니다. ⌘Q는 앱이 시작한 서버도 종료합니다. 터미널에서 먼저 실행한 서버는 계속 동작합니다. 로그인 자동 실행은 등록하지 않습니다.
+
+백엔드는 실행 시 설치된 Tack CLI를 사용합니다. 런처 자체를 업데이트하거나 기본 폴더와 포트를 바꾸려면 앱 종료 후 `tack app install`을 다시 실행하세요.
+
 ### 작업을 다음 세션으로 이어가기
 
 ```sh
@@ -82,12 +92,16 @@ tack search '로그인' --all-projects
 티켓의 상태는 `todo`, `in_progress`, `issue`, `qa`, `waiting`, `done`입니다. API 요청 표식과 보관 여부는 상태와 별도로 저장합니다. 완료 처리에는 해결 근거가 필요하고, QA 완료에는 실제 실행 결과와 판정이 필요합니다.
 
 - **태그.** 티켓 편집에서 태그를 쉼표로 구분해 입력하고, 목록의 태그 필터에서 선택합니다. 예를 들어 `BE API 수정 요청` 태그로 문제·대기에 흩어진 백엔드 수정 요청을 모아 볼 수 있습니다.
+- **빠른 필터**는 티켓 목록의 **필터 설정**에서 관리합니다. 프로젝트마다 태그를 최대 20개까지 고정하고 표시 이름을 지정하거나 API 요청·외부 요청 완료 필터를 숨길 수 있습니다. 고정 태그는 상태와 함께 선택할 수 있고 새 티켓에 자동 입력됩니다. 필터를 지워도 티켓에 붙인 태그는 유지됩니다. 표시 이름을 바꾸려면 `tack filter pin "Linear Triage" --label "Triage"`를 사용합니다. `tack filter unpin "Linear Triage"`는 고정만 해제합니다.
 - **외부 이슈 URL.** 다른 트래커에 등록한 이슈의 HTTPS 링크를 저장합니다. Tack은 링크를 로컬에 보관하고, 티켓 상세에 표시하며, **외부 요청 완료** 필터에 포함합니다. 이슈 생성과 수정은 해당 트래커에서 진행합니다. 링크를 비우면 표시가 해제됩니다.
 - **보관함.** 문제·대기 목록이나 티켓 상세에서 티켓을 보관합니다. 보관 티켓은 **보관함**에서 확인합니다. 상태별 집계와 미완료·완료·전체 목록은 보관하지 않은 티켓을 표시합니다. 보관함 칩을 다시 누르면 이전 목록으로 돌아갑니다. 보관을 해제하면 원래 상태로 돌아갑니다. 예전 방식으로 보관한 티켓은 변경 이력에서 마지막 상태를 읽고, 확인할 수 없으면 기존 분류에 따라 QA 또는 문제에 표시합니다.
 
 ```sh
 tack status --queue in_progress,todo --limit 10
 tack status --api-only --all
+tack filter list
+tack filter pin "Linear Triage"
+tack task add "접수한 오류 확인" --queue issue --tag "Linear Triage"
 tack status --tag 'BE API 수정 요청'
 tack status --external-requested
 tack status --queue archived

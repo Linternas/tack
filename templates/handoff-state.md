@@ -1,6 +1,6 @@
 ---
 name: handoff-state
-description: Save or resume Tack work at a handoff, pause, completion or expected context compression. Covers task ownership, relationships, evidence, checkpoints and recovery.
+description: Save or resume Tack work at a handoff, pause, completion or expected context compression. Use for project tags, quick filters, task ownership, relationships, evidence, checkpoints and recovery.
 ---
 
 # Unified Handoff State
@@ -19,6 +19,11 @@ description: Save or resume Tack work at a handoff, pause, completion or expecte
 - Use `tack task add TITLE --queue QUEUE` to create a task. Use `tack task update TASK_ID --json FILE` with a current `version` and a `queue` when changing the work state. Use `todo`, `in_progress`, `issue`, `qa`, `waiting` or `done` for work state. The `category` and `status` fields provide compatibility. Keep investigated problems in `issue` until implementation scope is agreed. Keep QA in `qa` while it runs. Use checkpoints for execution detail. Leave `in_progress` only while work continues.
 - Mark actual API requests with `tack task add TITLE --api-request --queue waiting` or versioned JSON `is_api_request: true`. Discover them with `tack status --api-only`. Keep the marker across state changes and clear it explicitly if the request scope changes. Set `page_path` with `--page /route` or versioned JSON after confirming the route in code or the browser. Leave it blank for non-UI work and unconfirmed routes.
 - Archive only when the cancellation, duplicate or replacement is established. Preserve history and include a reason or successor ID. Update `is_archived: true` with the current version. Use `tack status --queue archived` to find archived tickets and update `is_archived: false` to restore a ticket's work state.
+
+## Project tags and quick filters
+
+- For recurring sources or work types, check `tack filter list` in the target project. Reuse the existing tag value, even if its display label differs. Pin a missing tag with `tack filter pin "TAG"` when the user asks or repeated filtering is useful. Leave one-off labels unpinned. Rename with `--label "LABEL"` or use `tack filter unpin "TAG"` only when requested. Unpinning keeps ticket tags.
+- Add a confirmed tag with `tack task add "TITLE" --tag "TAG"` or merge it into the current `tags` array on a versioned update. Preserve other tags, queue and API marker. Check with `tack status --tag "TAG" --all`. For verified Linear Triage intake use `Linear Triage`. A Linear URL alone does not establish the source.
 
 ## Store and retrieve evidence
 

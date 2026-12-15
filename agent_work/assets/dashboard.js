@@ -97,7 +97,7 @@
       headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers },
     });
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || `처리에 실패했습니다. (${response.status})`);
+    if (!response.ok) throw Object.assign(new Error(data.error || `처리에 실패했습니다. (${response.status})`), {status: response.status});
     return data;
   }
 
@@ -111,17 +111,144 @@
     if ([...target.options].some((option) => option.value === current)) target.value = current;
   }
 
+  const filterDialog = $('quick-filter-settings');
+  const filterRows = $('quick-filter-rows');
+  const editorTags = $('task-form').elements.namedItem('tags');
+  let quickFilters = {version: 0, api: true, external: true, tags: []};
+
+  function applyFilters(settings) {
+    if (!settings || settings.version < quickFilters.version) return;
+    quickFilters = settings;
+    for (const [id, visible] of [['api-only', settings.api], ['external-requested', settings.external]]) {
+      $(id).closest('label').hidden = !visible;
+      if (!visible) $(id).checked = false;
+    }
+  }
+
+  function renderTagButtons(container, selected) {
+    container.hidden = !quickFilters.tags.length;
+    container.replaceChildren(...quickFilters.tags.map(({label, tag}) => {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'tag-shortcut';
+      chip.textContent = label;
+      chip.title = tag;
+      chip.dataset.tag = tag;
+      chip.setAttribute('aria-pressed', selected(tag.toLowerCase()));
+      return chip;
+    }));
+  }
+
+  function markEditorTags() {
+    const tags = new Set(split(editorTags.value).map(tag => tag.toLowerCase()));
+    for (const chip of $('editor-shortcuts').children) {
+      chip.setAttribute('aria-pressed', tags.has(chip.dataset.tag.toLowerCase()));
+    }
+  }
+
+  editorTags.addEventListener('input', markEditorTags);
+  $('editor-shortcuts').addEventListener('click', event => {
+    const chip = event.target.closest('[data-tag]');
+    if (!chip) return;
+    const tags = split(editorTags.value);
+    const others = tags.filter(value => value.toLowerCase() !== chip.dataset.tag.toLowerCase());
+    if (others.length === tags.length) others.push(chip.dataset.tag);
+    editorTags.value = others.join(', ');
+    markEditorTags();
+  });
+  $('quick-tags').addEventListener('click', event => {
+    const chip = event.target.closest('[data-tag]');
+    if (!chip) return;
+    const value = chip.dataset.tag.toLowerCase();
+    tagFilter.value = tagFilter.value === value ? '' : value;
+    render();
+    [...$('quick-tags').children].find(b => b.dataset.tag === chip.dataset.tag)?.focus({preventScroll:true});
+  });
+
+  function addTagRow(tag = '', label = '') {
+    const row = $('quick-filter-template').content.firstElementChild.cloneNode(true);
+    row.querySelector('[name=tag]').value = tag;
+    row.querySelector('[name=label]').value = label === tag ? '' : label;
+    row.querySelector('button').onclick = () => {
+      row.remove();
+      $('add-quick-tag').disabled = false;
+    };
+    filterRows.append(row);
+    $('add-quick-tag').disabled = filterRows.children.length >= 20;
+    return row;
+  }
+
+  function openFilters() {
+    filterDialog.dataset.version = quickFilters.version;
+    $('show-api-filter').checked = quickFilters.api;
+    $('show-external-filter').checked = quickFilters.external;
+    $('filter-error').hidden = true;
+    filterRows.replaceChildren();
+    $('add-quick-tag').disabled = false;
+    for (const {tag, label} of quickFilters.tags) addTagRow(tag, label);
+    $('available-tags').replaceChildren(...[...tagFilter.options].slice(1).map(option => new Option(option.textContent)));
+    filterDialog.showModal();
+    if (!quickFilters.tags.length) addTagRow().querySelector('input').focus();
+  }
+
+  $('open-quick-filters').onclick = openFilters;
+  const themeBody = document.querySelector('#theme-settings .form-body');
+  if (themeBody) {
+    const link = document.createElement('button');
+    link.type = 'button';
+    link.className = 'button secondary';
+    link.textContent = '티켓 빠른 필터 설정';
+    link.onclick = () => {
+      $('theme-settings').close();
+      openFilters();
+    };
+    themeBody.append(link);
+  }
+  $('add-quick-tag').onclick = () => addTagRow().querySelector('input').focus();
+  $('cancel-quick-filters').onclick = () => filterDialog.close();
+  filterDialog.addEventListener('cancel', event => {
+    if ($('filter-fields').disabled) event.preventDefault();
+  });
+  $('quick-filter-form').onsubmit = async event => {
+    event.preventDefault();
+    if ($('filter-fields').disabled) return;
+    const tags = [];
+    for (const row of filterRows.children) {
+      const tag = row.querySelector('[name=tag]').value.trim();
+      const label = row.querySelector('[name=label]').value.trim();
+      if (tag || label) tags.push({tag, label: label || tag});
+    }
+    const payload = {version: Number(filterDialog.dataset.version), tags,
+      api: $('show-api-filter').checked, external: $('show-external-filter').checked};
+    $('filter-fields').disabled = true;
+    $('filter-error').hidden = true;
+    try {
+      const settings = await request('/api/quick-filters', {method: 'POST', body: JSON.stringify(payload)});
+      applyFilters(settings);
+      filterDialog.close();
+      render();
+      toast('빠른 필터를 저장했습니다.');
+    } catch (error) {
+      $('filter-error').textContent = error.message;
+      $('filter-error').hidden = false;
+      if (error.status === 409) await refresh(false);
+    } finally {
+      $('filter-fields').disabled = false;
+    }
+  };
+
   function render() {
     const apiOnly = $('api-only').checked;
     const externalRequested = $('external-requested').checked;
     const view = state.archivedOnly ? 'archived' : state.mode;
-    const tags = new Map();
+    const tags = new Map(quickFilters.tags.map(({tag}) => [tag.toLowerCase(), tag]));
     for (const tag of state.tasks.flatMap(taskTags)) {
       const key = tag.toLowerCase();
       if (!tags.has(key)) tags.set(key, tag);
     }
     setOptions(tagFilter, Object.fromEntries([...tags].sort(([, a], [, b]) => a.localeCompare(b, 'ko'))), '모든 태그');
     const selectedTag = tagFilter.value;
+    renderTagButtons($('quick-tags'), key => selectedTag === key);
     $('metrics').setAttribute('aria-label', apiOnly ? 'API 요청 상태별 필터' : '작업 상태별 필터');
     const scoped = state.tasks.filter(task =>
       (!apiOnly || task.is_api_request) && (!externalRequested || externalIssueUrl(task)) &&
@@ -249,6 +376,7 @@
         data = await request('/api/tasks');
       } while (writeSequence !== state.taskWriteSequence);
       state.tasks = data.tasks;
+      applyFilters(data.quick_filters);
       state.loaded = true;
       $('connection-error').hidden = true;
       $('saved-at').textContent = `SQLite · ${date(data.saved_at)} 불러옴`;
@@ -615,11 +743,13 @@
     section.addEventListener('toggle', onToggle);
   }
 
-  function updateTicketUrl(id) {
+  function updateTicketUrl(id, {push = false} = {}) {
     const url = new URL(location.href);
     if (id) url.searchParams.set('ticket', id);
     else url.searchParams.delete('ticket');
-    if (url.href !== location.href) history.replaceState(history.state, '', url);
+    if (url.href === location.href) return;
+    if (push) history.pushState(history.state, '', url);
+    else history.replaceState(history.state, '', url);
   }
 
   function setDetailFullscreen(expanded) {
@@ -652,7 +782,7 @@
     }
   }
 
-  async function openDetail(id, {focus = true, originId = id} = {}) {
+  async function openDetail(id, {focus = true, originId = id, pushHistory = false} = {}) {
     const sequence = ++state.detailSequence;
     const panel = $('detail-panel');
     const opening = !panel.open;
@@ -662,7 +792,7 @@
     state.selectedId = id;
     $('detail-id').textContent = id;
     $('copy-detail-status').textContent = '';
-    updateTicketUrl(id);
+    updateTicketUrl(id, {push: pushHistory && !opening && switching});
     markSelectedTicket();
     if (switching) {
       state.detailVersion = null;
@@ -979,6 +1109,9 @@
     } else {
       fields.namedItem('queue').value = (!state.archivedOnly && state.queue) || 'todo';
     }
+    if (!task && tagFilter.value) editorTags.value = tagFilter.selectedOptions[0].textContent;
+    renderTagButtons($('editor-shortcuts'), () => false);
+    markEditorTags();
     fields.namedItem('is_api_request').checked = task ? task.is_api_request === true : $('api-only').checked;
     fields.namedItem('parent_id').value = task?.parent_id || parentId || '';
     if (parentId) { fields.namedItem('queue').value = 'todo'; $('editor-title').textContent = parentId+' 하위 작업 만들기'; }
@@ -1218,7 +1351,10 @@
       render();
       if (event.detail === 0) $('metrics').querySelector(`[data-queue="${queue}"]`)?.focus({preventScroll: true});
     } else if (button.dataset.open) {
-      openDetail(button.dataset.open, {originId: button.closest('[data-task-id]')?.dataset.taskId});
+      openDetail(button.dataset.open, {
+        originId: button.closest('[data-task-id]')?.dataset.taskId,
+        pushHistory: Boolean(button.closest('#detail-content .relation-list')),
+      });
     }
     else if (button.dataset.completeQa) openQaCompletion(button.dataset.completeQa);
     else if (button.dataset.edit) openEditor(button.dataset.edit);
@@ -1445,6 +1581,13 @@
       if ($('detail-panel').open) closeDetail({restoreFocus: false});
       $('search').focus();
     }
+  });
+  window.addEventListener('popstate', () => {
+    const id = new URLSearchParams(location.search).get('ticket');
+    if (id === state.selectedId) return;
+    const focus = !document.querySelector('dialog[open]:not(#detail-panel)');
+    if (id) openDetail(id, {focus});
+    else closeDetail({restoreFocus: focus});
   });
   window.addEventListener('beforeunload', (event) => {
     if (

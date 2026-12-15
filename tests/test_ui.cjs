@@ -229,6 +229,59 @@ test('opening and closing a drawer preserves the original list scroll', async (t
   assert.equal(list.scrollTop, 180);
 });
 
+test('related ticket navigation follows browser history and preserves the filtered list', {timeout: 3000}, async (t) => {
+  const original = makeTask('ISSUE-001', '목록 요청 버튼', 'issue', 'needs_recheck', {
+    relations: [{type: 'relates_to', task_id: 'DEC-001'}],
+  });
+  const related = makeTask('DEC-001', '담당자 정책', 'decision', 'waiting_decision');
+  const ui = await setup(t, [original, related], 'http://127.0.0.1:8788/?project=demo&workspace=%2Fwork#board');
+  const {history, location} = ui.window;
+  const initialLength = history.length;
+  const list = ui.$('ticket-list').querySelector('.table-scroll');
+  const assertTicket = (task) => {
+    assert.equal(ui.$('detail-panel').open, true);
+    assert.equal(ui.$('detail-id').textContent, task.id);
+    assert.equal(ui.$('detail-title').textContent, task.title);
+    assert.equal(location.search, `?project=demo&workspace=%2Fwork&ticket=${task.id}`);
+    assert.equal(location.hash, '#board');
+    assert.equal(ui.$('search').value, '목록');
+    assert.deepEqual(ui.rows(), [original.id]);
+    assert.equal(list.scrollTop, 180);
+  };
+  const traverse = async (direction) => {
+    const popped = new Promise(resolve => ui.window.addEventListener('popstate', resolve, {once: true}));
+    history[direction]();
+    await popped;
+    await tick();
+  };
+
+  await ui.change('search', '목록');
+  list.scrollTop = 180;
+  await ui.click('.task-title[data-open="ISSUE-001"]');
+  assertTicket(original);
+  assert.equal(history.length, initialLength);
+  await ui.click('.relation-list [data-open="DEC-001"]');
+  assertTicket(related);
+  assert.equal(history.length, initialLength + 1);
+
+  await ui.click('#refresh');
+  await traverse('back');
+  assertTicket(original);
+  await traverse('forward');
+  assertTicket(related);
+  assert.equal(history.length, initialLength + 1);
+
+  await ui.click('#close-detail');
+  assert.equal(ui.$('detail-panel').open, false);
+  assert.equal(ui.document.activeElement.dataset.open, original.id);
+  assert.equal(location.search, '?project=demo&workspace=%2Fwork');
+  await traverse('back');
+  assertTicket(original);
+  await traverse('forward');
+  assert.equal(ui.$('detail-panel').open, false);
+  assert.deepEqual(ui.rows(), [original.id]);
+});
+
 test('a primary backdrop click closes the drawer and returns focus to the original row', async (t) => {
   const ui = await setup(t, undefined, 'http://127.0.0.1:8788/?project=demo&workspace=%2Fwork');
   await ui.change('search', '목록');
@@ -1498,4 +1551,52 @@ test('page routes are escaped as text and legacy issues can add a route',async t
   await ui.click('[data-open="ISSUE-001"]');
   assert.equal(ui.document.querySelector('.detail-page-path code').textContent,unsafe);
   assert.equal(ui.document.querySelector('.detail-page-path svg'),null);
+});
+
+test('project shortcuts use the tag filter, compose with queues and keep tag data on removal', async t => {
+  const ui = await setup(t, [
+    makeTask('ISSUE-001', '문제', 'issue', 'needs_recheck', {tags: ['triage']}),
+    makeTask('API-001', '대기', 'api', 'waiting_api', {tags: ['TRIAGE']}),
+    makeTask('API-002', '별도 대기', 'api', 'waiting_api'),
+  ]);
+  const fetch = ui.window.fetch;
+  let saved;
+  ui.window.fetch = async (url, options) => {
+    if (url !== '/api/quick-filters') return fetch(url, options);
+    saved = JSON.parse(options.body);
+    saved.version += 1;
+    return {ok: true, json: async () => saved};
+  };
+  await ui.click('#open-quick-filters');
+  ui.document.querySelector('#quick-filter-rows [name=tag]').value = 'Triage';
+  ui.document.querySelector('#quick-filter-rows [name=label]').value = 'Linear <문의>';
+  await ui.click('#add-quick-tag');
+  ui.$('quick-filter-rows').lastChild.querySelector('[name=tag]').value = 'New';
+  await ui.click('#show-external-filter');
+  await ui.submit('quick-filter-form');
+  assert.equal(ui.$('external-requested').parentElement.hidden, true);
+  assert.equal(ui.$('quick-tags').firstChild.textContent, 'Linear <문의>');
+  await ui.click('#quick-tags button');
+  assert.equal(ui.$('tag-filter').value, 'triage');
+  assert.deepEqual(new Set(ui.rows()), new Set(['ISSUE-001','API-001']));
+  await ui.click('[data-queue=waiting]');
+  assert.deepEqual(ui.rows(), ['API-001']);
+  await ui.click('#quick-tags [data-tag=New]');
+  assert.deepEqual(ui.rows(), []);
+  await ui.click('#add-task');
+  const tags = ui.$('task-form').elements.namedItem('tags');
+  assert.equal(tags.value, 'New');
+  await ui.click('#editor-shortcuts button');
+  assert.equal(tags.value, 'New, Triage');
+  await ui.click('#editor-shortcuts [data-tag=New]');
+  assert.equal(tags.value, 'Triage');
+  await ui.click('#close-editor');
+  await ui.click('#open-quick-filters');
+  await ui.click('#quick-filter-rows button');
+  await ui.submit('quick-filter-form');
+  assert.equal(saved.version, 2);
+  assert.deepEqual(ui.records[0].tags, ['triage']);
+  await ui.click('#reset-filters');
+  assert.equal(ui.$('tag-filter').value, '');
+  assert.equal(ui.rows().length, 3);
 });
