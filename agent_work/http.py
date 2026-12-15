@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 from .store import BoardError, Store, timestamp
+from .quick_filters import read_filters, save_filters
 from .projects import by_id, projects, registered_workspaces
 from .project_lifecycle import read as project_state, preview as project_preview, change as project_change
 
@@ -24,9 +25,16 @@ class BoardServer(ThreadingHTTPServer):
     daemon_threads=True
 
     def __init__(self,address,store,project=None):
+        self.hub = None
         self.store=store
         self.project=project or {'id':'test','name':'Test','workspace':str(Path.cwd()),'source_roots':['docs','specs','.vscode/plans']}
         super().__init__(address,Handler)
+
+
+    def server_close(self):
+        if self.hub:
+            self.hub.close()
+        super().server_close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -50,12 +58,19 @@ class Handler(BaseHTTPRequestHandler):
             parsed=urlsplit(self.path)
             query=parse_qs(parsed.query)
             path=parsed.path
+            hub = self.server.hub
+            if hub and (path == '/api/autonomy' or path == '/autonomy' or path.startswith('/autonomy/')):
+                return hub.dispatch(self, path, write)
             project=self.server.project
+            local = hub.local() if hub else {}
             lifecycle_route=re.fullmatch(r'/api/projects/([^/]+)(?:/(archive|restore|delete))?',path)
             if lifecycle_route:
-                project=self.server.project if lifecycle_route[1]==self.server.project['id'] else by_id(lifecycle_route[1])
+                if lifecycle_route[1] in local:
+                    project = local[lifecycle_route[1]]
+                else:
+                    project=self.server.project if lifecycle_route[1]==self.server.project['id'] else by_id(lifecycle_route[1])
             if not lifecycle_route and path not in {'/api/projects','/projects'} and query.get('project',[project['id']])[0] != project['id']:
-                project=by_id(query['project'][0])
+                project=local.get(query['project'][0]) or by_id(query['project'][0])
             selected_workspace = query.get('workspace')
             if selected_workspace and not lifecycle_route and path not in {'/api/projects', '/projects'}:
                 if len(selected_workspace) != 1 or not registered_workspaces(project, selected_workspace[0]):
@@ -108,6 +123,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise BoardError('저장 내용의 크기를 확인해주세요.',413)
                 payload=json.loads(self.rfile.read(length))
                 if lifecycle_route and lifecycle_route[2] and self.command=='POST':
+                    if hub and hub.context(project)['url'] != '/autonomy/':
+                        raise BoardError('Autonomy 연결을 해제한 후 프로젝트를 변경하세요.',409)
                     return self.respond(project_change(project,lifecycle_route[2],payload))
                 if project['status']=='archived':raise BoardError('보관 프로젝트는 읽기 전용입니다. 프로젝트를 복원해주세요.',409)
                 if project['status']=='deleted':raise BoardError('삭제한 프로젝트입니다.',410)
@@ -129,6 +146,8 @@ class Handler(BaseHTTPRequestHandler):
                 if note_route and self.command=='PATCH':
                     from .notes import save_note
                     return self.respond(save_note(store,payload,note_route[1]))
+                if path == '/api/quick-filters' and self.command == 'POST':
+                    return self.respond(save_filters(store, payload))
                 if path=='/api/tasks' and self.command=='POST':
                     return self.respond(store.write(payload),201)
                 if re.fullmatch(r'/api/tasks/[A-Z0-9-]+',path) and self.command=='PATCH':
@@ -141,13 +160,20 @@ class Handler(BaseHTTPRequestHandler):
             if lifecycle_route and not lifecycle_route[2]:return self.respond(project_preview(project))
             if path=='/api/context':
                 registered=projects() if 'db_path' in project and not (Path(project['workspace'])/'.agent-work/project.json').exists() else [project]
+                if hub:
+                    registered = list({p['id']: p for p in [*projects(), *local.values(), self.server.project]}.values())
                 registered=[p for p in registered if p.get('status','active')!='deleted']
                 if project['status']=='archived' and not any(p['id']==project['id'] for p in registered):registered.append(project)
                 rows = [{'id':p['id'],'name':p['name'],'workspace':p['workspace'],
                          'status':p.get('status','active')} for p in registered]
-                return self.respond({'project':project,'projects':rows})
+                data = {'project': project, 'projects': rows}
+                if hub:
+                    data['autonomy'] = hub.context(project)
+                return self.respond(data)
             if path=='/api/projects':
                 registered=projects(include_archived=query.get('all')==['1']) if not (Path(project['workspace'])/'.agent-work/project.json').exists() else [project]
+                if hub:
+                    registered = list({p['id']: p for p in [*projects(include_archived=query.get('all')==['1']), *local.values(), self.server.project]}.values())
                 registered=[p for p in registered if p.get('status','active')!='deleted' and (query.get('all')==['1'] or p.get('status','active')!='archived')]
                 summaries=[]
                 for item in registered:
@@ -180,8 +206,10 @@ class Handler(BaseHTTPRequestHandler):
             if note_route:
                 from .notes import get_note
                 return self.respond(get_note(store,note_route[1]))
+            if path == '/api/quick-filters':
+                return self.respond(read_filters(store))
             if path=='/api/tasks':
-                return self.respond({'tasks':store.all(),'saved_at':timestamp()})
+                return self.respond({'tasks':store.all(),'saved_at':timestamp(),'quick_filters':read_filters(store)})
             if re.fullmatch(r'/api/tasks/[A-Z0-9-]+',path):
                 return self.respond(store.detail(path.rsplit('/',1)[1]))
             if path=='/api/worktrees':

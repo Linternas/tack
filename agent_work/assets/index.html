@@ -35,8 +35,10 @@
           <select id="area-filter" aria-label="영역 필터"><option value="">모든 영역</option></select>
           <select id="tag-filter" aria-label="태그 필터"><option value="">모든 태그</option></select>
           <select id="priority-filter" aria-label="우선순위 필터"><option value="">모든 우선순위</option><option>P1</option><option>P2</option><option>P3</option></select>
+          <div id="quick-tags" role="group" aria-label="고정 태그" hidden></div>
           <label class="api-request-filter"><input id="api-only" type="checkbox">API 요청만</label>
           <label class="api-request-filter"><input id="external-requested" type="checkbox">외부 요청 완료</label>
+          <button type="button" id="open-quick-filters" class="button quiet" aria-haspopup="dialog">필터 설정</button>
         </div>
         <div class="table-scroll"><table><thead class="ticket-list-columns"><tr><th scope="col">티켓</th></tr></thead><tbody id="task-rows"><tr><td class="empty">기록을 불러오는 중입니다.</td></tr></tbody></table></div>
         <footer class="board-footer"><span id="saved-at">SQLite · 연결 중</span></footer>
@@ -68,6 +70,40 @@
     </div>
     <div id="worktree-list" class="form-body" aria-live="polite"></div>
   </dialog>
+  <template id="quick-filter-template">
+    <div class="quick-filter-row">
+      <input name="tag" list="available-tags" maxlength="48" placeholder="태그 선택 또는 입력" aria-label="태그 이름">
+      <input name="label" maxlength="48" placeholder="태그 이름과 동일" aria-label="표시 이름">
+      <button class="button quiet" type="button" aria-label="빠른 필터 삭제">삭제</button>
+    </div>
+  </template>
+  <dialog id="quick-filter-settings" aria-labelledby="quick-filter-title">
+    <form id="quick-filter-form">
+      <header class="dialog-header"><h2 id="quick-filter-title">빠른 필터 설정</h2></header>
+      <fieldset id="filter-fields">
+        <div class="form-body">
+          <div><strong>기본 필터 표시</strong>
+            <div class="filter-switches">
+              <label class="api-request-filter"><input type="checkbox" id="show-api-filter">API 요청만</label>
+              <label class="api-request-filter"><input type="checkbox" id="show-external-filter">외부 요청 완료</label>
+            </div>
+          </div>
+          <div>
+            <div class="quick-title"><strong>고정 태그</strong><button id="add-quick-tag" class="text-button" type="button">＋ 태그 추가</button></div>
+            <p class="muted">목록과 티켓 편집기에 표시합니다. 필터를 삭제해도 기존 티켓의 태그는 유지됩니다.</p>
+            <div class="quick-filter-row muted"><span>태그</span><span>표시 이름 (선택)</span></div>
+            <div id="quick-filter-rows"></div>
+            <datalist id="available-tags"></datalist>
+          </div>
+        </div>
+        <div class="dialog-footer">
+          <span id="filter-error" role="alert" hidden></span>
+          <button type="button" id="cancel-quick-filters" class="button quiet">취소</button>
+          <button type="submit" class="button primary">저장</button>
+        </div>
+      </fieldset>
+    </form>
+  </dialog>
   <dialog id="editor" aria-labelledby="editor-title">
     <form id="task-form"><header class="dialog-header"><h2 id="editor-title">항목 추가</h2><button class="icon-button" type="button" id="close-editor" aria-label="편집 닫기">×</button></header>
       <div class="form-body">
@@ -78,6 +114,7 @@
         <label class="api-request-filter"><input name="is_api_request" type="checkbox">API 요청 항목</label>
         <div class="form-grid two"><label>영역<input name="areas" placeholder="공통, Scope 1, 수자원 (쉼표 구분)"></label><label>최근 확인일<input name="last_checked" type="date"></label></div>
         <label>태그 <small>쉼표로 구분하세요. 최대 20개, 태그당 48자</small><input name="tags" placeholder="BE API 수정 요청, 접근성"></label>
+        <div id="editor-shortcuts" role="group" aria-label="태그 선택" hidden></div>
         <label>한 줄 배경<textarea name="summary" rows="2" placeholder="현재 무엇이 문제이고 왜 필요한가요?"></textarea></label>
         <label>상세 / API 계약 / 결정할 질문<textarea name="detail" rows="4"></textarea></label>
         <div class="form-grid two"><label>다음 할 일<textarea name="next_action" rows="3"></textarea></label><label>완료·확인 기준<textarea name="acceptance" rows="3"></textarea></label></div>

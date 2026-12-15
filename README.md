@@ -28,6 +28,16 @@ tack dashboard --port 8788
 
 Open the [local dashboard](http://127.0.0.1:8788). You can use the CLI while the dashboard is stopped.
 
+With the optional Autonomy integration installed, use **Autonomy 전체** to connect projects and switch teams. Each connected workspace has its own worker and keeps running while you view a different project. Run `python3 -m autonomy install` from the Autonomy checkout, then restart `tack dashboard`. To link an existing local database, run `python3 -m autonomy --workspace /path/to/original-folder connect` from that checkout. [Open workspaces](http://127.0.0.1:8788/autonomy/)
+
+### Open Tack from the macOS Dock
+
+With the Tack CLI and Xcode Command Line Tools installed, run `tack app install` in the project you want to open by default. It builds `~/Applications/Tack.app` and pins it to the Dock. Use `--port 8788` to choose a port or `--no-dock` to skip pinning.
+
+Click the Dock icon to reuse a local Tack server or start one on demand. ⌘W closes the window. Click again to reopen it. ⌘Q also stops the server if the app started it. Servers launched in a terminal stay running. The installer does not register a login item.
+
+The app uses the installed CLI at launch. To refresh the native launcher or change the default workspace or port, quit the app and run `tack app install` again.
+
 ### Resume work in another session
 
 ```sh
@@ -82,12 +92,16 @@ Click anywhere on a ticket row to open the right-hand drawer. Read the next acti
 The six work queues are `todo`, `in_progress`, `issue`, `qa`, `waiting`, and `done`. The API request marker and archive flag are independent fields. Completing a ticket requires a resolution. Completing QA also requires an observed result and verdict.
 
 - **Tags (태그).** Add comma-separated tags in the editor and select one on the board. A tag such as `Backend API change` can group requests across the Issue and Waiting queues.
+- **Quick filters.** On the ticket board, open **필터 설정** to pin up to 20 tags per project, optionally rename their buttons, or hide the API and external request filters. Choose a pinned tag to filter any queue or prefill a new ticket. Removing a shortcut keeps existing ticket tags. Use `tack filter pin "Linear Triage" --label "Triage"` to change its display label. `tack filter unpin "Linear Triage"` removes only the shortcut.
 - **External issue (외부 이슈 URL).** Paste the HTTPS URL of an issue you filed in another tracker. Tack stores the link locally, exposes it in the drawer, and marks the ticket **External request filed (외부 요청 완료)**. Create and manage the issue in the external tracker. Clear the URL to remove the marker.
 - **Archive (보관함).** Archive a ticket from the Issue or Waiting list or from its detail view. Archived tickets appear in the separate **Archive** filter. Regular lists, including All tickets, and queue counts cover unarchived tickets. Toggle the Archive filter again to return to the previous view. Restoring a ticket returns it to its original queue. For older archives, Tack recovers the previous state from history when available and falls back to QA or Issue based on the stored category.
 
 ```sh
 tack status --queue in_progress,todo --limit 10
 tack status --api-only --all
+tack filter list
+tack filter pin "Linear Triage"
+tack task add "Review incoming issue" --queue issue --tag "Linear Triage"
 tack status --tag 'Backend API change'
 tack status --external-requested
 tack status --queue archived
